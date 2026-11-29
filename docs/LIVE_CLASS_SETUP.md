@@ -23,12 +23,30 @@ tutor can share a screen. Peer-to-peer media sends streams to connected
 participants, so network and device load increase with class size.
 
 Set `STUN_URL` to a public STUN service to help peers discover reachable
-addresses. Configure a real TURN relay for reliable calls between cellular,
-mobile, and restricted networks. Set all three `TURN_URL`, `TURN_USERNAME`, and
-`TURN_CREDENTIAL` values; `TURN_URL` accepts a comma-separated list. Without a
-working relay, WebRTC may connect on one network but fail between a laptop and
-phone on different networks. TURN credentials are sent only to authenticated
-participants in a live class and must remain in the server environment.
+addresses. For mobile, cellular, and restrictive networks, configure a TURN
+provider in the server environment:
+
+```text
+TURN_URLS=turn:relay.example:3478?transport=udp,turn:relay.example:3478?transport=tcp,turns:relay.example:443?transport=tcp
+TURN_USERNAME=<provider-username>
+TURN_CREDENTIAL=<provider-credential>
+```
+
+`TURN_URLS` is a comma-separated list; include the provider's UDP, TCP, and
+TLS-on-443 endpoints when available. The server sends these ICE settings only
+to authenticated live-class participants. Keep credentials server-side and
+never use a `NEXT_PUBLIC_` prefix. If TURN is not configured, the application
+uses STUN only, logs a warning, and shows the message "Connection may fail on
+some networks"; direct connections can still work on the same local network, but
+STUN alone cannot guarantee connections through strict NATs or firewalls.
+Legacy `TURN_URL` is still accepted, but new deployments should use
+`TURN_URLS`.
+
+The room uses a direct peer connection per participant pair (full mesh).
+Practical quality is usually limited to a small group (roughly 4-6 people
+total), depending on upload bandwidth and device CPU; this media path does not
+enforce that limit. A teacher-only peer topology would reduce student upload
+load, but is not part of this fix. No SFU or other media service is introduced.
 
 ## Browser recording
 

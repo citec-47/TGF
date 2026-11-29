@@ -1048,6 +1048,20 @@
   font-size: 0.66rem;
 }
 
+.room .mediaTurnWarning {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 6;
+  max-width: min(320px, calc(100% - 24px));
+  padding: 7px 10px;
+  border: 1px solid rgba(255, 213, 122, 0.45);
+  border-radius: 7px;
+  background: rgba(57, 43, 13, 0.92);
+  color: #ffe3a1;
+  font-size: 0.72rem;
+}
+
 .room .audioEnableButton {
   position: absolute;
   right: 16px;

@@ -31,6 +31,7 @@ import {
   isPeerMediaUuid,
   normalizePeerMediaSignal,
 } from "./live-session-peer.js";
+import { buildLiveClassIceConfiguration } from "./live-class-ice.js";
 
 interface CollaborationAccount {
   id: string;
@@ -81,6 +82,18 @@ const MAX_CHAT_FILES = 5;
 const MAX_CHAT_TOTAL_BYTES = 100 * 1024 * 1024;
 const ADMIN_EVENT_CHANNEL = "tgf_chat_admin";
 const CAMEROON_TIMEZONE = "Africa/Douala";
+let lastLiveClassIceWarning = "";
+
+function getLiveClassIceConfiguration() {
+  const configuration = buildLiveClassIceConfiguration();
+  const warning = configuration.warnings.join(" ");
+  if (warning && warning !== lastLiveClassIceWarning) {
+    console.warn("[live-class-media] " + warning);
+  }
+  lastLiveClassIceWarning = warning;
+  return configuration;
+}
+
 function isUuid(value: string): boolean {
   return /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value);
 }
@@ -2753,6 +2766,7 @@ async function handlePeerMediaRequest(
   if (access.response) return access.response;
 
   if (request.method === "GET") {
+    const liveClassIceConfiguration = getLiveClassIceConfiguration();
     const participantId = new URL(request.url).searchParams.get("participantId") || "";
     const afterValue = new URL(request.url).searchParams.get("after") || "0";
     const after = Number(afterValue);
@@ -2816,16 +2830,8 @@ async function handlePeerMediaRequest(
       participants: participantResult.rows,
       signals,
       cursor: signals.length ? signals[signals.length - 1].id : after,
-      iceServers: [
-        { urls: process.env.STUN_URL || "stun:stun.l.google.com:19302" },
-        ...(process.env.TURN_URL?.trim() && process.env.TURN_USERNAME && process.env.TURN_CREDENTIAL
-          ? [{
-            urls: process.env.TURN_URL.split(",").map((url) => url.trim()).filter(Boolean),
-            username: process.env.TURN_USERNAME,
-            credential: process.env.TURN_CREDENTIAL,
-          }]
-          : []),
-      ],
+      iceServers: liveClassIceConfiguration.iceServers,
+      turnConfigured: liveClassIceConfiguration.hasTurnRelay,
     });
   }
 
