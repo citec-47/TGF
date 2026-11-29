@@ -53,7 +53,7 @@ interface PeerMediaResponse {
 }
 
 class MediaRequestError extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(message: string, readonly status: number, readonly code?: string) {
     super(message);
     this.name = "MediaRequestError";
   }
@@ -83,14 +83,18 @@ async function requestMediaJson<T>(url: string, init?: RequestInit): Promise<T> 
     cache: "no-store",
     ...init,
   });
-  let result: (T & { error?: string }) | null = null;
+  let result: (T & { error?: string; code?: string }) | null = null;
   try {
     result = await response.json() as T & { error?: string };
   } catch {
     if (response.ok) throw new Error("The media service returned an invalid response.");
   }
   if (!response.ok) {
-    throw new MediaRequestError(result?.error || `The media request failed (${response.status}).`, response.status);
+    throw new MediaRequestError(
+      result?.error || `The media request failed (${response.status}).`,
+      response.status,
+      result?.code,
+    );
   }
   if (!result) throw new Error("The media service returned an empty response.");
   return result;
@@ -1031,15 +1035,21 @@ export default function LiveMediaRoom({
     }
     let active = true;
     let pollTimer: number | undefined;
+    let heartbeatTimer: number | undefined;
+    let visibilityHandler: (() => void) | null = null;
     let polling = false;
     let iceConfigurationLogged = false;
     let cursor = 0;
     let lastHeartbeat = 0;
+    let presenceRegistered = false;
+    let heartbeatInFlight: Promise<void> | null = null;
+    let stopReplacedParticipant: (() => void) | null = null;
     const participantId = crypto.randomUUID();
     participantIdRef.current = participantId;
     peerProfilesRef.current.clear();
     pendingCandidatesRef.current.clear();
     initiatedOffersRef.current.clear();
+    logMedia("media participant id assigned", { participantId, sessionId, role });
 
     const post = (body: Record<string, unknown>, keepalive = false) =>
       requestMediaJson(mediaUrl, {
@@ -1049,16 +1059,25 @@ export default function LiveMediaRoom({
         keepalive,
       });
 
-    const heartbeat = async () => {
-      if (!active) return;
-      await post({
-        action: "heartbeat",
+    const heartbeat = () => {
+      if (!active) return Promise.resolve();
+      if (heartbeatInFlight) return heartbeatInFlight;
+      const action = presenceRegistered ? "heartbeat" : "join";
+      const request = post({
+        action,
         participantId,
         cameraOn: cameraOnRef.current,
         microphoneOn: microphoneOnRef.current,
         screenOn: screenOnRef.current,
+      }).then(() => {
+        presenceRegistered = true;
+        lastHeartbeat = Date.now();
+        logMedia("media presence heartbeat", { action, participantId });
+      }).finally(() => {
+        heartbeatInFlight = null;
       });
-      lastHeartbeat = Date.now();
+      heartbeatInFlight = request;
+      return request;
     };
     heartbeatRef.current = heartbeat;
 
@@ -1068,6 +1087,7 @@ export default function LiveMediaRoom({
       payload: PeerSignalPayload,
     ) => {
       logMedia("signaling message send", {
+        senderParticipantId: participantId,
         recipientId,
         type,
         videoSources: type === "candidate"
@@ -1083,12 +1103,50 @@ export default function LiveMediaRoom({
       for (let attempt = 0; attempt < 3; attempt += 1) {
         try {
           await post({ action: "signal", participantId, recipientId, type, payload });
-          logMedia("signaling message sent", { recipientId, type, attempts: attempt + 1 });
+          logMedia("signaling message sent", {
+            senderParticipantId: participantId,
+            recipientId,
+            type,
+            attempts: attempt + 1,
+          });
           return;
         } catch (reason) {
+          if (reason instanceof MediaRequestError && reason.code === "sender_inactive") {
+            try {
+              await heartbeat();
+              logMedia("signaling sender presence restored", {
+                senderParticipantId: participantId,
+                recipientId,
+                type,
+              });
+              continue;
+            } catch (heartbeatReason) {
+              if (heartbeatReason instanceof MediaRequestError &&
+                  heartbeatReason.code === "participant_replaced") {
+                stopReplacedParticipant?.();
+                return;
+              }
+              throw heartbeatReason;
+            }
+          }
+          if (reason instanceof MediaRequestError && reason.code === "recipient_inactive") {
+            logMedia("stale peer rejected by signaling service", {
+              senderParticipantId: participantId,
+              recipientId,
+              type,
+              status: reason.status,
+            });
+            closePeer(recipientId);
+            return;
+          }
+          if (reason instanceof MediaRequestError && reason.code === "participant_replaced") {
+            stopReplacedParticipant?.();
+            return;
+          }
           const retryable = type === "candidate" && reason instanceof MediaRequestError &&
             [502, 503, 504].includes(reason.status);
           logMedia(retryable && attempt < 2 ? "signaling message retrying" : "signaling message send failed", {
+            senderParticipantId: participantId,
             recipientId,
             type,
             attempt: attempt + 1,
@@ -1119,6 +1177,23 @@ export default function LiveMediaRoom({
       initiatedOffersRef.current.delete(peerId);
       iceRestartingPeersRef.current.delete(peerId);
       setRemoteMedia((current) => current.filter((entry) => entry.participantId !== peerId));
+    };
+
+    stopReplacedParticipant = () => {
+      if (!active) return;
+      logMedia("participant registration replaced by another tab", { participantId, sessionId, role });
+      active = false;
+      if (pollTimer !== undefined) window.clearTimeout(pollTimer);
+      if (heartbeatTimer !== undefined) window.clearInterval(heartbeatTimer);
+      if (visibilityHandler) document.removeEventListener("visibilitychange", visibilityHandler);
+      heartbeatRef.current = null;
+      for (const peerId of [...peerConnectionsRef.current.keys()]) closePeer(peerId);
+      peerConnectionsRef.current.clear();
+      peerProfilesRef.current.clear();
+      setParticipants([]);
+      setRemoteMedia([]);
+      setMediaState("failed");
+      setError("This class is active in another tab. Continue in the most recently opened tab.");
     };
 
     const createPeer = async (participant: Participant): Promise<PeerConnectionState> => {
@@ -1614,7 +1689,7 @@ export default function LiveMediaRoom({
     };
 
     const startOffer = async (participant: Participant) => {
-      if (participantId.localeCompare(participant.id) >= 0 ||
+      if (!active || participantId.localeCompare(participant.id) >= 0 ||
           initiatedOffersRef.current.has(participant.id)) return;
       initiatedOffersRef.current.add(participant.id);
       try {
@@ -1666,6 +1741,7 @@ export default function LiveMediaRoom({
     };
 
     const receiveSignal = async (signal: PeerSignal) => {
+      if (!active) return;
       const participant = peerProfilesRef.current.get(signal.fromParticipantId);
       if (!participant) return;
       const peerState = await createPeer(participant);
@@ -1791,6 +1867,10 @@ export default function LiveMediaRoom({
         const nextProfiles = new Map(result.participants.map((participant) => [participant.id, participant]));
         peerProfilesRef.current = nextProfiles;
         setParticipants(result.participants);
+        logMedia("media participants refreshed", {
+          localParticipantId: participantId,
+          participantIds: result.participants.map((participant) => participant.id),
+        });
         const permissionSnapshot = JSON.stringify({
           localRole: role,
           participants: result.participants.map((participant) => ({
@@ -1814,9 +1894,11 @@ export default function LiveMediaRoom({
           if (!activePeerIds.has(peerId)) closePeer(peerId);
         }
         for (const participant of result.participants) {
+          if (!active) return;
           if (participant.id !== participantId) await startOffer(participant);
         }
         for (const signal of result.signals) await receiveSignal(signal);
+        if (!active) return;
         cursor = result.cursor;
         const hasConnectedPeer = [...peerConnectionsRef.current.values()]
           .some((peer) => peer.connection.connectionState === "connected");
@@ -1825,7 +1907,9 @@ export default function LiveMediaRoom({
         else setMediaState("waiting");
         setError("");
       } catch (reason) {
-        if (active) {
+        if (reason instanceof MediaRequestError && reason.code === "participant_replaced") {
+          stopReplacedParticipant?.();
+        } else if (active) {
           logMedia("peer media poll or signaling failed", { error: mediaError(reason, "Unknown media failure.") });
           setMediaState("failed");
           setError(mediaError(reason, "Live video could not connect. Retry by rejoining the class."));
@@ -1835,6 +1919,27 @@ export default function LiveMediaRoom({
         if (active) pollTimer = window.setTimeout(() => void poll(), 1200);
       }
     };
+
+    visibilityHandler = () => {
+      if (!active || document.visibilityState !== "visible") return;
+      lastHeartbeat = 0;
+      if (pollTimer !== undefined) window.clearTimeout(pollTimer);
+      pollTimer = window.setTimeout(() => void poll(), 0);
+    };
+    document.addEventListener("visibilitychange", visibilityHandler);
+    heartbeatTimer = window.setInterval(() => {
+      if (!active || Date.now() - lastHeartbeat < 5000) return;
+      void heartbeat().catch((reason: unknown) => {
+        if (reason instanceof MediaRequestError && reason.code === "participant_replaced") {
+          stopReplacedParticipant?.();
+          return;
+        }
+        logMedia("media presence heartbeat failed", {
+          participantId,
+          error: mediaError(reason, "The media presence update failed."),
+        });
+      });
+    }, 5000);
 
     setMediaState("connecting");
     setError("");
@@ -1862,6 +1967,8 @@ export default function LiveMediaRoom({
 
     return () => {
       active = false;
+      if (visibilityHandler) document.removeEventListener("visibilitychange", visibilityHandler);
+      if (heartbeatTimer !== undefined) window.clearInterval(heartbeatTimer);
       if (pollTimer !== undefined) window.clearTimeout(pollTimer);
       heartbeatRef.current = null;
       for (const peerId of peerConnectionsRef.current.keys()) closePeer(peerId);

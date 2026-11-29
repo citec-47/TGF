@@ -2780,7 +2780,11 @@ async function handlePeerMediaRequest(
       [sessionId, participantId, account.id],
     );
     if (!joined.rowCount) {
-      return services.jsonResponse(409, { error: "Rejoin the class to restore your media connection." });
+      return services.jsonResponse(409, {
+        error: "This media participant registration has expired or was replaced by another tab.",
+        code: "participant_replaced",
+        participantId,
+      });
     }
     const [participantResult, signalResult] = await Promise.all([
       services.pool.query(
@@ -2840,41 +2844,111 @@ async function handlePeerMediaRequest(
   if (!isPeerMediaUuid(participantId)) {
     return services.jsonResponse(400, { error: "The live media connection is invalid." });
   }
-  if (body.action === "heartbeat") {
+  if (body.action === "join" || body.action === "heartbeat") {
     if (typeof body.cameraOn !== "boolean" ||
         typeof body.microphoneOn !== "boolean" ||
         typeof body.screenOn !== "boolean") {
       return services.jsonResponse(400, { error: "The live media status is invalid." });
     }
-    const presence = await services.pool.query(
-      `INSERT INTO tgf_live_class_media_participants
-         (session_id, participant_id, user_id, camera_on, microphone_on, screen_on, last_seen_at)
-       SELECT $1, $2, $3, $4,
-              ($5 AND ($6 OR COALESCE(attendance.microphone_allowed, FALSE))),
-              $7, NOW()
-       FROM tgf_users media_user
-       LEFT JOIN tgf_live_session_attendance attendance
-         ON attendance.session_id = $1 AND attendance.user_id = media_user.id
-         AND attendance.participant_role = 'learner'
-       WHERE media_user.id = $3 AND media_user.account_status = 'active' AND media_user.is_frozen = FALSE
-       ON CONFLICT (session_id, participant_id) DO UPDATE SET
-         camera_on = EXCLUDED.camera_on,
-         microphone_on = EXCLUDED.microphone_on,
-         screen_on = EXCLUDED.screen_on,
-         last_seen_at = NOW()
-       WHERE tgf_live_class_media_participants.user_id = EXCLUDED.user_id
-       RETURNING participant_id`,
-      [sessionId, participantId, account.id, body.cameraOn, body.microphoneOn, account.role === "teacher", body.screenOn],
-    );
-    if (!presence.rowCount) {
-      return services.jsonResponse(409, { error: "Your live media session could not be registered." });
+    if (body.action === "join") {
+      const client = await services.pool.connect();
+      try {
+        await client.query("BEGIN");
+        await client.query("SELECT id FROM tgf_live_sessions WHERE id = $1 FOR UPDATE", [sessionId]);
+        const previous = await client.query(
+          `SELECT participant_id
+           FROM tgf_live_class_media_participants
+           WHERE session_id = $1 AND user_id = $2 AND participant_id <> $3`,
+          [sessionId, account.id, participantId],
+        );
+        const replacedParticipantIds = previous.rows.map((row) => String(row.participant_id));
+        if (replacedParticipantIds.length > 0) {
+          await client.query(
+            `DELETE FROM tgf_live_class_media_signals
+             WHERE session_id = $1
+               AND (from_participant_id = ANY($2::uuid[]) OR to_participant_id = ANY($2::uuid[]))`,
+            [sessionId, replacedParticipantIds],
+          );
+          await client.query(
+            `DELETE FROM tgf_live_class_media_participants
+             WHERE session_id = $1 AND user_id = $2 AND participant_id <> $3`,
+            [sessionId, account.id, participantId],
+          );
+        }
+        const presence = await client.query(
+          `INSERT INTO tgf_live_class_media_participants
+             (session_id, participant_id, user_id, camera_on, microphone_on, screen_on, last_seen_at)
+           SELECT $1, $2, $3, $4,
+                  ($5 AND ($6 OR COALESCE(attendance.microphone_allowed, FALSE))),
+                  $7, NOW()
+           FROM tgf_users media_user
+           LEFT JOIN tgf_live_session_attendance attendance
+             ON attendance.session_id = $1 AND attendance.user_id = media_user.id
+             AND attendance.participant_role = 'learner'
+           WHERE media_user.id = $3 AND media_user.account_status = 'active' AND media_user.is_frozen = FALSE
+           ON CONFLICT (session_id, participant_id) DO UPDATE SET
+             camera_on = EXCLUDED.camera_on,
+             microphone_on = EXCLUDED.microphone_on,
+             screen_on = EXCLUDED.screen_on,
+             last_seen_at = NOW()
+           WHERE tgf_live_class_media_participants.user_id = EXCLUDED.user_id
+           RETURNING participant_id`,
+          [sessionId, participantId, account.id, body.cameraOn, body.microphoneOn, account.role === "teacher", body.screenOn],
+        );
+        if (!presence.rowCount) {
+          await client.query("ROLLBACK");
+          return services.jsonResponse(409, { error: "Your live media session could not be registered." });
+        }
+        await client.query("COMMIT");
+        console.info("[live-class-media] participant registered", {
+          sessionId,
+          userId: account.id,
+          participantId,
+          replacedParticipantIds,
+        });
+      } catch (reason) {
+        await client.query("ROLLBACK");
+        throw reason;
+      } finally {
+        client.release();
+      }
+    } else {
+      const presence = await services.pool.query(
+        `UPDATE tgf_live_class_media_participants participant
+         SET camera_on = $4,
+             microphone_on = ($5 AND ($6 OR COALESCE((
+               SELECT attendance.microphone_allowed
+               FROM tgf_live_session_attendance attendance
+               WHERE attendance.session_id = $1 AND attendance.user_id = $3
+                 AND attendance.participant_role = 'learner'
+             ), FALSE))),
+             screen_on = $7,
+             last_seen_at = NOW()
+         WHERE participant.session_id = $1 AND participant.participant_id = $2
+           AND participant.user_id = $3
+           AND EXISTS (
+             SELECT 1 FROM tgf_users media_user
+             WHERE media_user.id = $3
+               AND media_user.account_status = 'active'
+               AND media_user.is_frozen = FALSE
+           )
+         RETURNING participant_id`,
+        [sessionId, participantId, account.id, body.cameraOn, body.microphoneOn, account.role === "teacher", body.screenOn],
+      );
+      if (!presence.rowCount) {
+        return services.jsonResponse(409, {
+          error: "This media participant registration was replaced by another tab.",
+          code: "participant_replaced",
+          participantId,
+        });
+      }
     }
     await services.pool.query(
       `DELETE FROM tgf_live_class_media_signals
        WHERE session_id = $1 AND created_at < NOW() - INTERVAL '1 day'`,
       [sessionId],
     );
-    return services.jsonResponse(200, { updated: true });
+    return services.jsonResponse(200, { updated: true, participantId });
   }
   if (body.action === "signal") {
     const recipientId = typeof body.recipientId === "string" ? body.recipientId : "";
@@ -2883,18 +2957,48 @@ async function handlePeerMediaRequest(
       return services.jsonResponse(400, { error: "The live media signal is invalid." });
     }
     const activePeers = await services.pool.query(
-      `SELECT 1
-       FROM tgf_live_class_media_participants sender
-       JOIN tgf_live_class_media_participants recipient
-         ON recipient.session_id = sender.session_id
-       WHERE sender.session_id = $1 AND sender.participant_id = $2
-         AND sender.user_id = $3 AND sender.last_seen_at > NOW() - INTERVAL '30 seconds'
-         AND recipient.participant_id = $4
-         AND recipient.last_seen_at > NOW() - INTERVAL '30 seconds'`,
+      `SELECT
+         EXISTS (
+           SELECT 1
+           FROM tgf_live_class_media_participants sender
+           WHERE sender.session_id = $1 AND sender.participant_id = $2
+             AND sender.user_id = $3
+             AND sender.last_seen_at > NOW() - INTERVAL '30 seconds'
+         ) AS sender_active,
+         EXISTS (
+           SELECT 1
+           FROM tgf_live_class_media_participants recipient
+           WHERE recipient.session_id = $1 AND recipient.participant_id = $4
+             AND recipient.last_seen_at > NOW() - INTERVAL '30 seconds'
+         ) AS recipient_active`,
       [sessionId, participantId, account.id, recipientId],
     );
-    if (!activePeers.rowCount) {
-      return services.jsonResponse(409, { error: "The other participant is no longer connected." });
+    const peerPresence = activePeers.rows[0];
+    if (!peerPresence?.sender_active) {
+      console.warn("[live-class-media] signal rejected: sender inactive", {
+        sessionId,
+        senderParticipantId: participantId,
+        recipientParticipantId: recipientId,
+      });
+      return services.jsonResponse(409, {
+        error: "Your media participant registration is no longer active.",
+        code: "sender_inactive",
+        senderParticipantId: participantId,
+        recipientParticipantId: recipientId,
+      });
+    }
+    if (!peerPresence.recipient_active) {
+      console.warn("[live-class-media] signal rejected: recipient inactive", {
+        sessionId,
+        senderParticipantId: participantId,
+        recipientParticipantId: recipientId,
+      });
+      return services.jsonResponse(409, {
+        error: "The other participant is no longer connected.",
+        code: "recipient_inactive",
+        senderParticipantId: participantId,
+        recipientParticipantId: recipientId,
+      });
     }
     const inserted = await services.pool.query(
       `INSERT INTO tgf_live_class_media_signals
