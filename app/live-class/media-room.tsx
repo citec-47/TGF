@@ -65,7 +65,6 @@ interface PeerConnectionState {
   screenSender: RTCRtpSender;
   audioSender: RTCRtpSender;
   statsTimer: number | null;
-  qualityVideoPaused: boolean;
   screenBitrate: number;
 }
 
@@ -1197,11 +1196,9 @@ export default function LiveMediaRoom({
         screenSender: screenTransceiver.sender,
         audioSender: audioTransceiver.sender,
         statsTimer: null,
-        qualityVideoPaused: false,
         screenBitrate: 1_500_000,
       };
       peerConnectionsRef.current.set(participant.id, peerState);
-      let poorConnectionSamples = 0;
       let goodConnectionSamples = 0;
       let currentVideoBitrate = isTeacher ? 900_000 : 350_000;
       connection.onicecandidate = (event) => {
@@ -1252,7 +1249,7 @@ export default function LiveMediaRoom({
               if (microphoneTrack) microphoneTrack.enabled = canPublishAudio;
               const screenTrack = screenStreamRef.current?.getVideoTracks()[0];
               await Promise.all([
-                peerState.videoSender.replaceTrack(cameraTrack && !peerState.qualityVideoPaused ? cameraTrack : null),
+                peerState.videoSender.replaceTrack(cameraTrack),
                 peerState.audioSender.replaceTrack(canPublishAudio ? microphoneTrack : null),
                 peerState.screenSender.replaceTrack(screenTrack?.readyState === "live" ? screenTrack : null),
               ]);
@@ -1473,6 +1470,7 @@ export default function LiveMediaRoom({
                   (packetLossPercent !== null && packetLossPercent >= 5);
                 const quality = { roundTripMs, packetLossPercent, videoBitrateKbps, resolution, poorConnection };
                 setDebugPeerQuality((current) => ({ ...current, [participant.id]: quality }));
+                const senderTrack = peerState.videoSender.track;
                 if (roundTripMs !== null || packetLossPercent !== null) {
                   if (!isTeacher) {
                     if (poorConnection) {
@@ -1484,7 +1482,6 @@ export default function LiveMediaRoom({
                     }
                   }
                   if (poorConnection) {
-                    poorConnectionSamples += 1;
                     goodConnectionSamples = 0;
                     if (peerState.screenBitrate !== 500_000) {
                       peerState.screenBitrate = 500_000;
@@ -1494,28 +1491,12 @@ export default function LiveMediaRoom({
                       currentVideoBitrate = 180_000;
                       void setSenderBitrate(peerState.videoSender, currentVideoBitrate, "student camera");
                     }
-                    if (!isTeacher && poorConnectionSamples >= 2 && !peerState.qualityVideoPaused) {
-                      peerState.qualityVideoPaused = true;
-                      await peerState.videoSender.replaceTrack(null);
-                      logMedia("student video paused to preserve audio", { participantId: participant.id, ...quality });
-                    }
                   } else {
                     goodConnectionSamples += 1;
-                    poorConnectionSamples = 0;
                     if (goodConnectionSamples >= 2) {
                       if (peerState.screenBitrate !== 1_500_000) {
                         peerState.screenBitrate = 1_500_000;
                         void setSenderBitrate(peerState.screenSender, peerState.screenBitrate, "screen");
-                      }
-                      if (!isTeacher && peerState.qualityVideoPaused) {
-                        const cameraTrack = cameraOnRef.current
-                          ? cameraStreamRef.current?.getVideoTracks()[0]
-                          : null;
-                        if (cameraTrack?.readyState === "live") {
-                          await peerState.videoSender.replaceTrack(cameraTrack);
-                        }
-                        peerState.qualityVideoPaused = false;
-                        logMedia("student video resumed after recovery", { participantId: participant.id });
                       }
                       if (!isTeacher && currentVideoBitrate !== 350_000) {
                         currentVideoBitrate = 350_000;
@@ -1526,17 +1507,46 @@ export default function LiveMediaRoom({
                 }
                 if (poorConnection) logMedia("poor peer connection", { participantId: participant.id, ...quality });
                 logMedia("peer RTP media stats", {
+                  localParticipantId: participantIdRef.current,
                   participantId: participant.id,
+                  role: isTeacher ? "teacher" : "learner",
                   connectionState: connection.connectionState,
                   signalingState: connection.signalingState,
+                  videoSenderTrack: senderTrack
+                    ? {
+                        id: senderTrack.id,
+                        readyState: senderTrack.readyState,
+                        enabled: senderTrack.enabled,
+                        muted: senderTrack.muted,
+                      }
+                    : null,
                   quality,
                   media: reports
                     .filter((report) => report.type === "inbound-rtp" || report.type === "outbound-rtp")
-                    .map((report) => ({
-                      direction: report.type,
-                      kind: (report as RTCStats & { kind?: string; mediaType?: string }).kind ||
-                        (report as RTCStats & { mediaType?: string }).mediaType || "unknown",
-                    })),
+                    .map((report) => {
+                      const rtp = report as RTCStats & {
+                        kind?: string;
+                        mediaType?: string;
+                        trackIdentifier?: string;
+                        mid?: string;
+                        bytesReceived?: number;
+                        bytesSent?: number;
+                        framesDecoded?: number;
+                        framesEncoded?: number;
+                        framesReceived?: number;
+                      };
+                      return {
+                        direction: report.type,
+                        kind: rtp.kind || rtp.mediaType || "unknown",
+                        trackId: rtp.trackIdentifier || null,
+                        mid: rtp.mid || null,
+                        bytesSent: rtp.bytesSent ?? null,
+                        bytesReceived: rtp.bytesReceived ?? null,
+                        framesEncoded: rtp.framesEncoded ?? null,
+                        framesDecoded: rtp.framesDecoded ?? null,
+                        framesReceived: rtp.framesReceived ?? null,
+                      };
+                    }),
                 });
               } catch (reason) {
                 logMedia("peer RTP stats failed", { participantId: participant.id, error: String(reason) });
@@ -1884,7 +1894,7 @@ export default function LiveMediaRoom({
       if (track) track.enabled = enabled;
       try {
         await Promise.all([...peerConnectionsRef.current.values()].map((peer) =>
-          peer.videoSender.replaceTrack(enabled && !peer.qualityVideoPaused ? track || null : null)));
+          peer.videoSender.replaceTrack(enabled ? track || null : null)));
       } catch (reason) {
         logMedia("local video track publication failed", {
           action: enabled ? "enable" : "disable",
