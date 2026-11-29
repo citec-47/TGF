@@ -296,7 +296,19 @@ export function ParticipantAvatar({
   return <span className={styles.participantInitial} aria-hidden="true">{name.trim().charAt(0).toUpperCase() || "?"}</span>;
 }
 
-function VideoView({ stream, label, className, muted = true }: { stream: MediaStream; label: string; className: string; muted?: boolean }) {
+function VideoView({
+  stream,
+  label,
+  className,
+  muted = true,
+  playPrompt = "Tap to join audio/video",
+}: {
+  stream: MediaStream;
+  label: string;
+  className: string;
+  muted?: boolean;
+  playPrompt?: string;
+}) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [needsGesture, setNeedsGesture] = useState(false);
   useEffect(() => {
@@ -359,7 +371,7 @@ function VideoView({ stream, label, className, muted = true }: { stream: MediaSt
               logMedia("video playback still blocked", { label, error: mediaError(error, "Playback remains blocked.") }));
           }}
         >
-          Tap to join audio/video
+          {playPrompt}
         </button>
       )}
     </>
@@ -2150,6 +2162,7 @@ export default function LiveMediaRoom({
       {debugEnabled && (
         <aside className={styles.mediaDebugPanel} aria-label="Media diagnostics">
           <strong>Media diagnostics</strong>
+          <span>Build: {process.env.NEXT_PUBLIC_BUILD_VERSION || "local"}</span>
           <span>
             Secure context: {debugIceConfig ? (debugIceConfig.secureContext ? "yes" : "no") : "checking"} ·
             TURN configured: {debugIceConfig ? (debugIceConfig.hasTurnRelay ? "yes" : "no") : "checking"}
@@ -2180,7 +2193,8 @@ export default function LiveMediaRoom({
                 stream={mainStream}
                 label={mainLabel}
                 className={styles.mediaMainVideo}
-                muted
+                muted={isTeacher}
+                playPrompt={isTeacher ? undefined : "Tap to play video"}
               />
               : (
                 <div className={styles.mediaPlaceholder}>
