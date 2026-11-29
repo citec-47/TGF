@@ -121,6 +121,33 @@ function addVideoSourceLabels(
   return { ...description, videoSources };
 }
 
+function getActiveVideoTrack(stream: MediaStream | null): MediaStreamTrack | null {
+  return stream?.getVideoTracks().find((track) =>
+    track.readyState === "live" && !track.muted) || null;
+}
+
+function describeVideoSections(sdp: string | undefined) {
+  if (!sdp) return [];
+  const sections: string[][] = [];
+  for (const line of sdp.split(/\r?\n/)) {
+    if (line.startsWith("m=")) sections.push([line]);
+    else if (sections.length) sections[sections.length - 1].push(line);
+  }
+  return sections
+    .filter((section) => section[0].startsWith("m=video"))
+    .map((section) => {
+      const port = Number(section[0].match(/^m=video\s+(\d+)/)?.[1] || 0);
+      const direction = section.find((line) => /^a=(sendrecv|sendonly|recvonly|inactive)$/.test(line))
+        ?.slice(2) || "sendrecv";
+      return {
+        mid: section.find((line) => line.startsWith("a=mid:"))?.slice(6) || null,
+        port,
+        direction,
+        active: port > 0 && (direction === "sendrecv" || direction === "sendonly"),
+      };
+    });
+}
+
 function describeTracks(stream: MediaStream | null) {
   return stream?.getTracks().map((track) => ({
     kind: track.kind,
@@ -276,7 +303,16 @@ function VideoView({ stream, label, className, muted = true }: { stream: MediaSt
     const video = videoRef.current;
     if (!video) return;
     video.srcObject = stream;
-    logMedia("video track attached", { label, streamId: stream.id, tracks: describeTracks(stream) });
+    logMedia("video track attached", {
+      label,
+      streamId: stream.id,
+      muted: video.muted,
+      autoPlay: video.autoplay,
+      playsInline: video.playsInline,
+      width: video.clientWidth,
+      height: video.clientHeight,
+      tracks: describeTracks(stream),
+    });
     const playVideo = () => {
       void video.play().then(() => setNeedsGesture(false)).catch((error: unknown) => {
         setNeedsGesture(true);
@@ -289,6 +325,9 @@ function VideoView({ stream, label, className, muted = true }: { stream: MediaSt
         label,
         width: video.videoWidth,
         height: video.videoHeight,
+        muted: video.muted,
+        autoPlay: video.autoplay,
+        playsInline: video.playsInline,
         tracks: describeTracks(stream),
       });
     };
@@ -1020,6 +1059,9 @@ export default function LiveMediaRoom({
       logMedia("signaling message send", {
         recipientId,
         type,
+        videoSources: type === "candidate"
+          ? undefined
+          : (payload as RTCSessionDescriptionInit & { videoSources?: Record<string, VideoTrackSource> }).videoSources,
         payloadLength: type === "candidate"
           ? (payload as RTCIceCandidateInit).candidate?.length || 0
           : (payload as RTCSessionDescriptionInit).sdp?.length || 0,
@@ -1211,6 +1253,7 @@ export default function LiveMediaRoom({
                 participantId: participant.id,
                 signalingState: connection.signalingState,
                 sdpLength: connection.localDescription.sdp?.length || 0,
+                videoSections: describeVideoSections(connection.localDescription.sdp),
               });
               await sendSignal(
                 participant.id,
@@ -1289,19 +1332,20 @@ export default function LiveMediaRoom({
           : undefined;
         const source = kind === "audio"
           ? "microphone"
-          : labeledSource || (event.transceiver === screenTransceiver ? "screen" : "camera");
+          : labeledSource || "camera";
         const sharingTeacherScreen = profile.role === "teacher" &&
           (profile.screenOn || (profile.id === participantIdRef.current && screenOnRef.current));
         const slot = kind === "audio"
           ? "audio-element"
-          : source === "screen" || (profile.role === "teacher" && !sharingTeacherScreen)
+          : ((source === "screen" && profile.role === "teacher") ||
+            (profile.role === "teacher" && !sharingTeacherScreen))
             ? "main-stage"
             : "participant-strip";
         logMedia("remote media stored for rendering", {
           participantId: participant.id,
           kind,
           source,
-          sourceLabel: labeledSource ? "signaling-mid" : "legacy-transceiver-fallback",
+          sourceLabel: labeledSource ? "signaling-mid" : "missing-label-default-camera",
           slot,
           trackId: event.track.id,
           streamId: event.streams[0]?.id || null,
@@ -1570,6 +1614,7 @@ export default function LiveMediaRoom({
           participantId: participant.id,
           sdpLength: connection.localDescription.sdp?.length || 0,
           signalingState: connection.signalingState,
+          videoSections: describeVideoSections(connection.localDescription.sdp),
         });
         await sendSignal(
           participant.id,
@@ -1671,6 +1716,7 @@ export default function LiveMediaRoom({
           participantId: participant.id,
           sdpLength: connection.localDescription.sdp?.length || 0,
           signalingState: connection.signalingState,
+          videoSections: describeVideoSections(connection.localDescription.sdp),
         });
         await sendSignal(
           participant.id,
@@ -1715,6 +1761,7 @@ export default function LiveMediaRoom({
           });
           if (!hasTurnRelay) {
             logMedia("TURN not configured", { warning: "Connection may fail on some networks." });
+            console.warn("[live-class-media] TURN is not configured; some networks may not connect.");
           }
           setDebugIceConfig({ secureContext: window.isSecureContext, hasTurnRelay });
           iceConfigurationLogged = true;
@@ -1928,11 +1975,25 @@ export default function LiveMediaRoom({
       Number(right.role === "teacher") - Number(left.role === "teacher") ||
       left.name.localeCompare(right.name)),
   [participantSearch, participants]);
-  const screenVideo = remoteMedia.find((entry) =>
-    entry.kind === "video" && entry.source === "screen" && entry.active);
-  const localScreen = screenOn ? screenStreamRef.current : null;
   const teacher = participants.find((participant) => participant.role === "teacher");
-  const teacherIsSharingScreen = Boolean(teacher?.screenOn || (isTeacher && screenOn));
+  const teacherScreenEntry = teacher?.screenOn
+    ? remoteMedia.find((entry) =>
+      entry.participantId === teacher.id && entry.kind === "video" &&
+      entry.source === "screen" && entry.active &&
+      entry.stream.getVideoTracks().some((track) => track.readyState === "live" && !track.muted))
+    : undefined;
+  const localScreenTrack = isTeacher && screenOn
+    ? getActiveVideoTrack(screenStreamRef.current)
+    : null;
+  const teacherScreenTrack = isTeacher
+    ? localScreenTrack
+    : getActiveVideoTrack(teacherScreenEntry?.stream || null);
+  const teacherScreenStream = teacherScreenTrack
+    ? isTeacher ? screenStreamRef.current : teacherScreenEntry?.stream || null
+    : null;
+  const isScreenSharing = Boolean(teacherScreenTrack && teacherScreenStream);
+  const screenVideo = !isTeacher && isScreenSharing ? teacherScreenEntry : undefined;
+  const localScreen = isTeacher && isScreenSharing ? teacherScreenStream : null;
   const microphoneStatusFor = (participant: Participant): "on" | "muted" | "connecting" => {
     if (participant.id === participantIdRef.current) {
       const track = microphoneStreamRef.current?.getAudioTracks()[0];
@@ -1947,35 +2008,42 @@ export default function LiveMediaRoom({
   const teacherPeerState = teacher && teacher.id !== participantIdRef.current
     ? debugPeerStates[teacher.id]
     : null;
-  const teacherCamera = teacher?.id === participantIdRef.current
-    ? (cameraOn ? localVideo : null)
-    : remoteMedia.find((entry) =>
-      entry.kind === "video" && entry.participantId === teacher?.id &&
-      entry.source === "camera" && entry.active)?.stream || null;
-  const teacherStream = teacherIsSharingScreen ? null : teacherCamera;
-  const mainStream = localScreen || screenVideo?.stream || teacherStream || (isTeacher && cameraOn ? localVideo : null);
+  const teacherCameraEntry = teacher && teacher.id !== participantIdRef.current
+    ? remoteMedia.find((entry) =>
+      entry.participantId === teacher.id && entry.kind === "video" &&
+      entry.source === "camera" && entry.active &&
+      entry.stream.getVideoTracks().some((track) => track.readyState === "live" && !track.muted))
+    : undefined;
+  const isLocalTeacher = isTeacher && (!teacher || teacher.id === participantIdRef.current);
+  const teacherCameraTrack = isLocalTeacher
+    ? cameraOn ? getActiveVideoTrack(localVideo) : null
+    : getActiveVideoTrack(teacherCameraEntry?.stream || null);
+  const teacherCameraStream = teacherCameraTrack
+    ? isLocalTeacher ? localVideo : teacherCameraEntry?.stream || null
+    : null;
+  const teacherStream = isScreenSharing ? null : teacherCameraStream;
+  const mainStream = isScreenSharing ? teacherScreenStream : teacherStream;
   const mainStageRouteRef = useRef("");
   useEffect(() => {
-    const lookingFor = teacherIsSharingScreen ? "teacher-screen" : "teacher-camera";
+    const lookingFor = isScreenSharing ? "teacher-screen" : "teacher-camera";
     const selected = localScreen
       ? { source: "local-screen", streamId: localScreen.id }
       : screenVideo
         ? { participantId: screenVideo.participantId, source: "screen", streamId: screenVideo.stream.id }
         : teacherStream
           ? { participantId: teacher?.id, source: "camera", streamId: teacherStream.id }
-          : mainStream
-            ? { source: "local-camera", streamId: mainStream.id }
-            : null;
-    const route = JSON.stringify({ lookingFor, teacherId: teacher?.id || null, selected });
+          : null;
+    const route = JSON.stringify({ lookingFor, teacherId: teacher?.id || null, isScreenSharing, selected });
     if (route === mainStageRouteRef.current) return;
     mainStageRouteRef.current = route;
     logMedia("main stage video route", {
       lookingFor,
       teacherId: teacher?.id || null,
-      teacherIsSharingScreen,
+      isScreenSharing,
+      teacherScreenTrackId: teacherScreenTrack?.id || null,
       selected,
     });
-  }, [localScreen, mainStream, screenVideo, teacher?.id, teacherIsSharingScreen, teacherStream]);
+  }, [isScreenSharing, localScreen, screenVideo, teacher?.id, teacherScreenTrack, teacherStream]);
   const mainLabel = localScreen
     ? "Your shared screen"
     : screenVideo
@@ -1993,8 +2061,8 @@ export default function LiveMediaRoom({
           ? "Waiting for video"
           : "Connecting video";
   const stripParticipants = visibleParticipants.filter((participant) =>
-    participant.role !== "teacher" || teacherIsSharingScreen);
-  const galleryScreen = localScreen || screenVideo?.stream || null;
+    participant.role !== "teacher" || isScreenSharing);
+  const galleryScreen = isScreenSharing ? teacherScreenStream : null;
   const galleryScreenName = localScreen ? "Your shared screen" : `${screenVideo?.name || teacherName}'s shared screen`;
   const hasActiveRemoteTrack = remoteMedia.some((entry) => entry.active);
   const classroomClass = [
@@ -2061,11 +2129,6 @@ export default function LiveMediaRoom({
 
   return (
     <div className={classroomClass}>
-      {classStatus === "live" && debugIceConfig && !debugIceConfig.hasTurnRelay && (
-        <div className={styles.mediaTurnWarning} role="status">
-          Connection may fail on some networks. TURN is not configured.
-        </div>
-      )}
       <div className={styles.viewControls}>
         <div className={styles.viewModeButtons} role="group" aria-label="Classroom view">
           <button type="button" aria-pressed={viewMode === "speaker"} onClick={() => setViewMode("speaker")}>Speaker</button>
