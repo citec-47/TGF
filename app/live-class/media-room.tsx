@@ -6,15 +6,20 @@ import styles from "./room.module.css";
 type ParticipantRole = "teacher" | "student";
 type MediaKind = "audio" | "video";
 type PeerSignalType = "offer" | "answer" | "candidate";
+type PeerMediaDirection = "t2s" | "s2t";
 type VideoTrackSource = "camera" | "screen";
 type ViewMode = "speaker" | "gallery";
 type StripPosition = "right" | "left" | "top" | "bottom";
 type PeerSignalPayload =
-  | (RTCIceCandidateInit & { peerConnectionId?: string })
+  | (RTCIceCandidateInit & {
+      peerConnectionId?: string;
+      direction?: PeerMediaDirection;
+    })
   | (RTCSessionDescriptionInit & {
       videoSources?: Record<string, VideoTrackSource>;
       peerConnectionId?: string;
       negotiationId?: string;
+      direction?: PeerMediaDirection;
     });
 
 interface PendingPeerCandidate {
@@ -69,6 +74,8 @@ class MediaRequestError extends Error {
 }
 
 interface PeerConnectionState {
+  participantId: string;
+  direction: PeerMediaDirection;
   connectionId: string;
   pendingNegotiationId: string | null;
   connection: RTCPeerConnection;
@@ -81,10 +88,14 @@ interface PeerConnectionState {
 
 function getPeerSenders(peerState: PeerConnectionState) {
   const { videoSender, screenSender, audioSender } = peerState;
-  if (!videoSender || !screenSender || !audioSender) {
+  if (!videoSender || !audioSender) {
     throw new Error("Media transceivers are not ready for this peer connection.");
   }
   return { videoSender, screenSender, audioSender };
+}
+
+function peerConnectionKey(participantId: string, direction: PeerMediaDirection) {
+  return `${direction}:${participantId}`;
 }
 
 interface LiveMediaRoomProps {
@@ -131,14 +142,14 @@ function logMedia(event: string, details: Record<string, unknown> = {}) {
 function addVideoSourceLabels(
   connection: RTCPeerConnection,
   videoSender: RTCRtpSender,
-  screenSender: RTCRtpSender,
+  screenSender: RTCRtpSender | null,
   description: RTCSessionDescriptionInit,
 ): RTCSessionDescriptionInit & { videoSources: Record<string, VideoTrackSource> } {
   const videoSources: Record<string, VideoTrackSource> = {};
   for (const transceiver of connection.getTransceivers()) {
     if (!transceiver.mid) continue;
     if (transceiver.sender === videoSender) videoSources[transceiver.mid] = "camera";
-    if (transceiver.sender === screenSender) videoSources[transceiver.mid] = "screen";
+    if (screenSender && transceiver.sender === screenSender) videoSources[transceiver.mid] = "screen";
   }
   return { ...description, videoSources };
 }
@@ -585,6 +596,8 @@ export default function LiveMediaRoom({
   const microphoneAllowedRef = useRef(isTeacher);
   const heartbeatRef = useRef<(() => Promise<void>) | null>(null);
   const peerConnectionsRef = useRef(new Map<string, PeerConnectionState>());
+  const localSendDirection: PeerMediaDirection = isTeacher ? "t2s" : "s2t";
+  const incomingDirection: PeerMediaDirection = isTeacher ? "s2t" : "t2s";
   const peerProfilesRef = useRef(new Map<string, Participant>());
   const participantsRef = useRef<Participant[]>(participants);
   const iceRestartingPeersRef = useRef(new Set<string>());
@@ -763,8 +776,9 @@ export default function LiveMediaRoom({
     const shouldPublish = enabled && permitted;
     track.enabled = shouldPublish;
     try {
-      await Promise.all([...peerConnectionsRef.current.values()].map(({ audioSender }) =>
-        audioSender?.replaceTrack(shouldPublish ? track : null)));
+      await Promise.all([...peerConnectionsRef.current.values()]
+        .filter((peer) => peer.direction === localSendDirection)
+        .map(({ audioSender }) => audioSender?.replaceTrack(shouldPublish ? track : null)));
     } catch (reason) {
       logMedia("local audio track publication failed", {
         tracks: describeTracks(new MediaStream([track])),
@@ -776,12 +790,13 @@ export default function LiveMediaRoom({
     logMedia(shouldPublish ? "microphone published" : "microphone unpublished", {
       tracks: describeTracks(shouldPublish ? new MediaStream([track]) : null),
       permitted,
-      peers: peerConnectionsRef.current.size,
+      peers: [...peerConnectionsRef.current.values()]
+        .filter((peer) => peer.direction === localSendDirection).length,
     });
     microphoneOnRef.current = shouldPublish;
     setMicrophoneOn(shouldPublish);
     await heartbeatRef.current?.();
-  }, [ensureMicrophone, isTeacher]);
+  }, [ensureMicrophone, isTeacher, localSendDirection]);
 
   const upsertRemoteMedia = useCallback((
     participant: Participant,
@@ -1131,34 +1146,38 @@ export default function LiveMediaRoom({
 
     const sendSignal = async (
       recipientId: string,
+      direction: PeerMediaDirection,
       type: PeerSignalType,
       payload: PeerSignalPayload,
     ) => {
+      const signalPayload = { ...payload, direction } as PeerSignalPayload;
       logMedia("signaling message send", {
         senderParticipantId: participantId,
         recipientId,
+        direction,
         type,
-        peerConnectionId: (payload as { peerConnectionId?: string }).peerConnectionId || null,
-        negotiationId: (payload as { negotiationId?: string }).negotiationId || null,
+        peerConnectionId: (signalPayload as { peerConnectionId?: string }).peerConnectionId || null,
+        negotiationId: (signalPayload as { negotiationId?: string }).negotiationId || null,
         videoSources: type === "candidate"
           ? undefined
-          : (payload as RTCSessionDescriptionInit & { videoSources?: Record<string, VideoTrackSource> }).videoSources,
+          : (signalPayload as RTCSessionDescriptionInit & { videoSources?: Record<string, VideoTrackSource> }).videoSources,
         payloadLength: type === "candidate"
-          ? (payload as RTCIceCandidateInit).candidate?.length || 0
-          : (payload as RTCSessionDescriptionInit).sdp?.length || 0,
+          ? (signalPayload as RTCIceCandidateInit).candidate?.length || 0
+          : (signalPayload as RTCSessionDescriptionInit).sdp?.length || 0,
         candidateType: type === "candidate"
-          ? (payload as RTCIceCandidateInit).candidate?.match(/\btyp\s+(\w+)/)?.[1] || "unknown"
+          ? (signalPayload as RTCIceCandidateInit).candidate?.match(/\btyp\s+(\w+)/)?.[1] || "unknown"
           : undefined,
       });
       for (let attempt = 0; attempt < 3; attempt += 1) {
         try {
-          await post({ action: "signal", participantId, recipientId, type, payload });
+          await post({ action: "signal", participantId, recipientId, type, payload: signalPayload });
           logMedia("signaling message sent", {
             senderParticipantId: participantId,
             recipientId,
+            direction,
             type,
-            peerConnectionId: (payload as { peerConnectionId?: string }).peerConnectionId || null,
-            negotiationId: (payload as { negotiationId?: string }).negotiationId || null,
+            peerConnectionId: (signalPayload as { peerConnectionId?: string }).peerConnectionId || null,
+            negotiationId: (signalPayload as { negotiationId?: string }).negotiationId || null,
             attempts: attempt + 1,
           });
           return;
@@ -1169,6 +1188,7 @@ export default function LiveMediaRoom({
               logMedia("signaling sender presence restored", {
                 senderParticipantId: participantId,
                 recipientId,
+                direction,
                 type,
               });
               continue;
@@ -1185,6 +1205,7 @@ export default function LiveMediaRoom({
             logMedia("stale peer rejected by signaling service", {
               senderParticipantId: participantId,
               recipientId,
+              direction,
               type,
               status: reason.status,
             });
@@ -1200,6 +1221,7 @@ export default function LiveMediaRoom({
           logMedia(retryable && attempt < 2 ? "signaling message retrying" : "signaling message send failed", {
             senderParticipantId: participantId,
             recipientId,
+            direction,
             type,
             attempt: attempt + 1,
             error: mediaError(reason, "The signaling request failed."),
@@ -1210,25 +1232,27 @@ export default function LiveMediaRoom({
       }
     };
 
-    const closePeer = (peerId: string) => {
-      const peer = peerConnectionsRef.current.get(peerId);
-      if (peer?.statsTimer !== null && peer?.statsTimer !== undefined) {
-        window.clearInterval(peer.statsTimer);
+    const closePeer = (peerId: string, direction?: PeerMediaDirection) => {
+      const peers = [...peerConnectionsRef.current.entries()]
+        .filter(([, peer]) => peer.participantId === peerId &&
+          (!direction || peer.direction === direction));
+      for (const [key, peer] of peers) {
+        if (peer.statsTimer !== null) window.clearInterval(peer.statsTimer);
+        const restartTimer = iceRestartTimersRef.current.get(key);
+        if (restartTimer !== undefined) window.clearTimeout(restartTimer);
+        peer.connection.close();
+        peerConnectionsRef.current.delete(key);
+        remoteVideoSourcesRef.current.delete(key);
+        iceRestartTimersRef.current.delete(key);
+        iceRestartAttemptsRef.current.delete(key);
+        previousPeerStatsRef.current.delete(key);
+        pendingCandidatesRef.current.delete(key);
+        remotePeerConnectionIdsRef.current.delete(key);
+        initiatedOffersRef.current.delete(key);
+        iceRestartingPeersRef.current.delete(key);
       }
-      const restartTimer = iceRestartTimersRef.current.get(peerId);
-      if (restartTimer !== undefined) window.clearTimeout(restartTimer);
-      peer?.connection.close();
-      peerConnectionsRef.current.delete(peerId);
-      remoteVideoSourcesRef.current.delete(peerId);
       poorCameraPeersRef.current.delete(peerId);
       if (poorCameraPeersRef.current.size === 0) void setCameraCaptureQuality(false);
-      iceRestartTimersRef.current.delete(peerId);
-      iceRestartAttemptsRef.current.delete(peerId);
-      previousPeerStatsRef.current.delete(peerId);
-      pendingCandidatesRef.current.delete(peerId);
-      remotePeerConnectionIdsRef.current.delete(peerId);
-      initiatedOffersRef.current.delete(peerId);
-      iceRestartingPeersRef.current.delete(peerId);
       setRemoteMedia((current) => current.filter((entry) => entry.participantId !== peerId));
     };
 
@@ -1240,7 +1264,9 @@ export default function LiveMediaRoom({
       if (heartbeatTimer !== undefined) window.clearInterval(heartbeatTimer);
       if (visibilityHandler) document.removeEventListener("visibilitychange", visibilityHandler);
       heartbeatRef.current = null;
-      for (const peerId of [...peerConnectionsRef.current.keys()]) closePeer(peerId);
+      for (const peer of [...peerConnectionsRef.current.values()]) {
+        closePeer(peer.participantId, peer.direction);
+      }
       peerConnectionsRef.current.clear();
       peerProfilesRef.current.clear();
       setParticipants([]);
@@ -1249,45 +1275,63 @@ export default function LiveMediaRoom({
       setError("This class is active in another tab. Continue in the most recently opened tab.");
     };
 
-    const createPeer = async (participant: Participant): Promise<PeerConnectionState> => {
-      const existing = peerConnectionsRef.current.get(participant.id);
+    const createPeer = async (
+      participant: Participant,
+      direction: PeerMediaDirection,
+    ): Promise<PeerConnectionState> => {
+      const key = peerConnectionKey(participant.id, direction);
+      const existing = peerConnectionsRef.current.get(key);
       if (existing) return existing;
       let camera: MediaStream | null = null;
-      try {
-        camera = await ensureCamera();
-      } catch (reason) {
-        cameraOnRef.current = false;
-        setCameraOn(false);
-        setCameraError(mediaError(reason, "Camera access is unavailable. You can still listen to the class."));
-        logMedia("camera unavailable while creating peer", { participantId: participant.id, error: String(reason) });
-      }
       let microphone: MediaStream | null = null;
-      try {
-        microphone = await ensureMicrophone();
-      } catch (reason) {
-        logMedia("microphone unavailable while creating peer", { participantId: participant.id, error: String(reason) });
+      const localSender = direction === localSendDirection;
+      if (localSender) {
+        try {
+          camera = await ensureCamera();
+        } catch (reason) {
+          cameraOnRef.current = false;
+          setCameraOn(false);
+          setCameraError(mediaError(reason, "Camera access is unavailable. You can still listen to the class."));
+          logMedia("camera unavailable while creating peer", {
+            participantId: participant.id,
+            direction,
+            error: String(reason),
+          });
+        }
+        try {
+          microphone = await ensureMicrophone();
+        } catch (reason) {
+          logMedia("microphone unavailable while creating peer", {
+            participantId: participant.id,
+            direction,
+            error: String(reason),
+          });
+        }
       }
       const connection = new RTCPeerConnection({
         iceServers: iceServersRef.current,
         iceTransportPolicy: "all",
       });
       const connectionId = crypto.randomUUID();
-      const videoTransceiver = isTeacher
-        ? connection.addTransceiver("video", { direction: "sendrecv" })
+      const videoTransceiver = localSender
+        ? connection.addTransceiver("video", { direction: "sendonly" })
         : null;
-      const screenTransceiver = isTeacher
-        ? connection.addTransceiver("video", { direction: "sendrecv" })
+      const screenTransceiver = localSender && direction === "t2s"
+        ? connection.addTransceiver("video", { direction: "sendonly" })
         : null;
-      const audioTransceiver = isTeacher
-        ? connection.addTransceiver("audio", { direction: "sendrecv" })
+      const audioTransceiver = localSender
+        ? connection.addTransceiver("audio", { direction: "sendonly" })
         : null;
-      const currentVideo = isTeacher && cameraOnRef.current ? camera?.getVideoTracks()[0] || null : null;
-      const currentScreen = isTeacher ? screenStreamRef.current?.getVideoTracks()[0] || null : null;
-      const currentAudio = isTeacher && microphoneOnRef.current
+      const currentVideo = localSender && cameraOnRef.current ? camera?.getVideoTracks()[0] || null : null;
+      const currentScreen = localSender && direction === "t2s"
+        ? screenStreamRef.current?.getVideoTracks()[0] || null
+        : null;
+      const currentAudio = localSender && (isTeacher || microphoneAllowedRef.current) && microphoneOnRef.current
         ? microphone?.getAudioTracks()[0] || null
         : null;
       logMedia("peer transceivers created", {
         participantId: participant.id,
+        direction,
         connectionId,
         transceivers: connection.getTransceivers().map((transceiver) => ({
           kind: transceiver.receiver.track.kind,
@@ -1306,22 +1350,28 @@ export default function LiveMediaRoom({
           screen: describeTrack(currentScreen),
           audio: describeTrack(currentAudio),
         },
-        waitingForRemoteOfferTransceivers: !isTeacher,
+        waitingForRemoteOfferTransceivers: !localSender,
       });
-      if (videoTransceiver && screenTransceiver && audioTransceiver) {
+      if (videoTransceiver && audioTransceiver) {
         try {
           await videoTransceiver.sender.replaceTrack(currentVideo);
           logMedia("local video track published", { participantId: participant.id, tracks: describeTracks(camera) });
-          await setSenderBitrate(videoTransceiver.sender, 900_000, "camera");
-          await screenTransceiver.sender.replaceTrack(currentScreen);
-          logMedia("local screen track published", { participantId: participant.id, tracks: describeTracks(screenStreamRef.current) });
-          await setSenderBitrate(screenTransceiver.sender, 1_500_000, "screen");
+          await setSenderBitrate(videoTransceiver.sender, isTeacher ? 900_000 : 350_000, "camera");
+          if (screenTransceiver) {
+            await screenTransceiver.sender.replaceTrack(currentScreen);
+            logMedia("local screen track published", {
+              participantId: participant.id,
+              tracks: describeTracks(screenStreamRef.current),
+            });
+            await setSenderBitrate(screenTransceiver.sender, 1_500_000, "screen");
+          }
           await audioTransceiver.sender.replaceTrack(currentAudio);
           await setSenderBitrate(audioTransceiver.sender, 64_000, "microphone");
           logMedia("local audio track published", { participantId: participant.id, tracks: describeTracks(microphone) });
         } catch (reason) {
           logMedia("local track publication failed", {
             participantId: participant.id,
+            direction,
             videoTrackId: currentVideo?.id || null,
             screenTrackId: currentScreen?.id || null,
             audioTrackId: currentAudio?.id || null,
@@ -1331,12 +1381,15 @@ export default function LiveMediaRoom({
         }
         logMedia("tracks published", {
           participantId: participant.id,
+          direction,
           video: describeTracks(currentVideo ? new MediaStream([currentVideo]) : null),
           screen: describeTracks(currentScreen ? new MediaStream([currentScreen]) : null),
           audio: describeTracks(currentAudio ? new MediaStream([currentAudio]) : null),
         });
       }
       const peerState: PeerConnectionState = {
+        participantId: participant.id,
+        direction,
         connectionId,
         pendingNegotiationId: null,
         connection,
@@ -1346,22 +1399,27 @@ export default function LiveMediaRoom({
         statsTimer: null,
         screenBitrate: 1_500_000,
       };
-      peerConnectionsRef.current.set(participant.id, peerState);
+      peerConnectionsRef.current.set(key, peerState);
       let goodConnectionSamples = 0;
       let currentVideoBitrate = isTeacher ? 900_000 : 350_000;
       connection.onicecandidate = (event) => {
         if (event.candidate && active) {
           logMedia("local ICE candidate gathered", {
             participantId: participant.id,
+            direction,
             connectionId,
             type: event.candidate.type,
             protocol: event.candidate.protocol,
           });
-          void sendSignal(participant.id, "candidate", {
+          void sendSignal(participant.id, direction, "candidate", {
             ...event.candidate.toJSON(),
             peerConnectionId: connectionId,
           }).catch((reason: unknown) => {
-            logMedia("ICE candidate signaling failed", { participantId: participant.id, error: String(reason) });
+            logMedia("ICE candidate signaling failed", {
+              participantId: participant.id,
+              direction,
+              error: String(reason),
+            });
             setError(mediaError(reason, "A live media connection could not be established."));
           });
         }
@@ -1369,10 +1427,10 @@ export default function LiveMediaRoom({
       const restartFailedPeer = (minimumDelay = 0) => {
         if ((connection.iceConnectionState !== "failed" &&
             connection.iceConnectionState !== "disconnected") ||
-            !isTeacher ||
-            iceRestartingPeersRef.current.has(participant.id) ||
-            iceRestartTimersRef.current.has(participant.id)) return;
-        const attempt = iceRestartAttemptsRef.current.get(participant.id) || 0;
+            !localSender ||
+            iceRestartingPeersRef.current.has(key) ||
+            iceRestartTimersRef.current.has(key)) return;
+        const attempt = iceRestartAttemptsRef.current.get(key) || 0;
         const delay = Math.max(minimumDelay, Math.min(1000 * (2 ** Math.min(attempt, 4)), 15000));
         setDebugPeerStates((current) => ({
           ...current,
@@ -1382,15 +1440,20 @@ export default function LiveMediaRoom({
             reconnecting: true,
           },
         }));
-        logMedia("ICE reconnect scheduled", { participantId: participant.id, attempt: attempt + 1, delay });
+        logMedia("ICE reconnect scheduled", {
+          participantId: participant.id,
+          direction,
+          attempt: attempt + 1,
+          delay,
+        });
         const timer = window.setTimeout(() => {
-          iceRestartTimersRef.current.delete(participant.id);
+          iceRestartTimersRef.current.delete(key);
           if (!active || connection.connectionState === "closed") return;
           if (connection.signalingState !== "stable") {
             restartFailedPeer(1000);
             return;
           }
-          iceRestartingPeersRef.current.add(participant.id);
+          iceRestartingPeersRef.current.add(key);
           void (async () => {
             try {
               await attachLocalTracks(peerState, participant.id);
@@ -1401,9 +1464,10 @@ export default function LiveMediaRoom({
               const offer = await connection.createOffer({ iceRestart: true });
               await connection.setLocalDescription(offer);
               if (!connection.localDescription) throw new Error("The browser could not create an ICE restart offer.");
-              iceRestartAttemptsRef.current.set(participant.id, attempt + 1);
+              iceRestartAttemptsRef.current.set(key, attempt + 1);
               logMedia("ICE restart offer created", {
                 participantId: participant.id,
+                direction,
                 connectionId: peerState.connectionId,
                 signalingState: connection.signalingState,
                 sdpLength: connection.localDescription.sdp?.length || 0,
@@ -1413,6 +1477,7 @@ export default function LiveMediaRoom({
               });
               await sendSignal(
                 participant.id,
+                direction,
                 "offer",
                 {
                   ...addVideoSourceLabels(
@@ -1427,10 +1492,11 @@ export default function LiveMediaRoom({
               );
             } catch (reason) {
               peerState.pendingNegotiationId = null;
-              iceRestartingPeersRef.current.delete(participant.id);
-              iceRestartAttemptsRef.current.set(participant.id, attempt + 1);
+              iceRestartingPeersRef.current.delete(key);
+              iceRestartAttemptsRef.current.set(key, attempt + 1);
               logMedia("ICE restart failed", {
                 participantId: participant.id,
+                direction,
                 error: mediaError(reason, "The ICE restart failed."),
               });
               setError(mediaError(reason, "The media connection could not restart."));
@@ -1438,11 +1504,12 @@ export default function LiveMediaRoom({
             }
           })();
         }, delay);
-        iceRestartTimersRef.current.set(participant.id, timer);
+        iceRestartTimersRef.current.set(key, timer);
       };
       connection.onsignalingstatechange = () => {
         logMedia("signaling state", {
           participantId: participant.id,
+          direction,
           state: connection.signalingState,
           localDescriptionType: connection.localDescription?.type || null,
           remoteDescriptionType: connection.remoteDescription?.type || null,
@@ -1451,6 +1518,7 @@ export default function LiveMediaRoom({
       };
       connection.onicegatheringstatechange = () => logMedia("ICE gathering state", {
         participantId: participant.id,
+        direction,
         state: connection.iceGatheringState,
       });
       connection.ontrack = (event) => {
@@ -1458,7 +1526,8 @@ export default function LiveMediaRoom({
         logMedia("track subscribed", {
           participantId: participant.id,
           localConnectionId: peerState.connectionId,
-          remoteConnectionId: remotePeerConnectionIdsRef.current.get(participant.id) || null,
+          direction,
+          remoteConnectionId: remotePeerConnectionIdsRef.current.get(key) || null,
           participantName: profile.name,
           kind: event.track.kind,
           trackId: event.track.id,
@@ -1476,22 +1545,25 @@ export default function LiveMediaRoom({
         });
         event.track.addEventListener("mute", () => logMedia("remote track muted", {
           participantId: participant.id,
+          direction,
           kind: event.track.kind,
           trackId: event.track.id,
         }));
         event.track.addEventListener("unmute", () => logMedia("remote track unmuted", {
           participantId: participant.id,
+          direction,
           kind: event.track.kind,
           trackId: event.track.id,
         }));
         event.track.addEventListener("ended", () => logMedia("remote track ended", {
           participantId: participant.id,
+          direction,
           kind: event.track.kind,
           trackId: event.track.id,
         }), { once: true });
         const kind = event.track.kind === "video" ? "video" : "audio";
         const labeledSource = event.transceiver.mid
-          ? remoteVideoSourcesRef.current.get(participant.id)?.get(event.transceiver.mid)
+          ? remoteVideoSourcesRef.current.get(key)?.get(event.transceiver.mid)
           : undefined;
         const source = kind === "audio"
           ? "microphone"
@@ -1506,8 +1578,9 @@ export default function LiveMediaRoom({
             : "participant-strip";
         logMedia("remote media stored for rendering", {
           participantId: participant.id,
+          direction,
           localConnectionId: peerState.connectionId,
-          remoteConnectionId: remotePeerConnectionIdsRef.current.get(participant.id) || null,
+          remoteConnectionId: remotePeerConnectionIdsRef.current.get(key) || null,
           kind,
           source,
           sourceLabel: labeledSource ? "signaling-mid" : "missing-label-default-camera",
@@ -1522,33 +1595,38 @@ export default function LiveMediaRoom({
       };
       connection.onconnectionstatechange = () => {
         if (!active) return;
-        setDebugPeerStates((current) => ({
-          ...current,
-          [participant.id]: {
-            connection: connection.connectionState,
-            ice: connection.iceConnectionState,
-            reconnecting: connection.connectionState === "disconnected" ||
-              connection.connectionState === "failed" ||
-              iceRestartingPeersRef.current.has(participant.id),
-          },
-        }));
+        if (direction === incomingDirection) {
+          setDebugPeerStates((current) => ({
+            ...current,
+            [participant.id]: {
+              connection: connection.connectionState,
+              ice: connection.iceConnectionState,
+              reconnecting: connection.connectionState === "disconnected" ||
+                connection.connectionState === "failed" ||
+                iceRestartingPeersRef.current.has(key),
+            },
+          }));
+        }
         logMedia("peer connection state", {
           participantId: participant.id,
+          direction,
           localConnectionId: peerState.connectionId,
-          remoteConnectionId: remotePeerConnectionIdsRef.current.get(participant.id) || null,
+          remoteConnectionId: remotePeerConnectionIdsRef.current.get(key) || null,
           connectionState: connection.connectionState,
           iceConnectionState: connection.iceConnectionState,
         });
         if (connection.connectionState === "connected") {
-          iceRestartAttemptsRef.current.delete(participant.id);
-          iceRestartingPeersRef.current.delete(participant.id);
-          setDebugPeerStates((current) => ({
-            ...current,
-            [participant.id]: { connection: "connected", ice: connection.iceConnectionState, reconnecting: false },
-          }));
-          void logSelectedCandidatePair(connection, participant.id).then((pair) => {
-            if (pair) setDebugCandidatePairs((current) => ({ ...current, [participant.id]: pair }));
-          });
+          iceRestartAttemptsRef.current.delete(key);
+          iceRestartingPeersRef.current.delete(key);
+          if (direction === incomingDirection) {
+            setDebugPeerStates((current) => ({
+              ...current,
+              [participant.id]: { connection: "connected", ice: connection.iceConnectionState, reconnecting: false },
+            }));
+            void logSelectedCandidatePair(connection, participant.id).then((pair) => {
+              if (pair) setDebugCandidatePairs((current) => ({ ...current, [participant.id]: pair }));
+            });
+          }
           if (peerState.statsTimer === null) {
             const logRtpStats = async () => {
               if (!active || connection.connectionState !== "connected") return;
@@ -1580,7 +1658,7 @@ export default function LiveMediaRoom({
                     }) | undefined;
                 const bytesSent = outboundVideo?.bytesSent || 0;
                 const now = Date.now();
-                const previous = previousPeerStatsRef.current.get(participant.id);
+                const previous = previousPeerStatsRef.current.get(key);
                 const elapsedSeconds = previous ? (now - previous.at) / 1000 : 0;
                 const videoBitrateKbps = previous && elapsedSeconds > 0
                   ? Math.max(0, Math.round(((bytesSent - previous.bytesSent) * 8) / elapsedSeconds / 1000))
@@ -1597,7 +1675,7 @@ export default function LiveMediaRoom({
                 const packetsLostDelta = previous
                   ? Math.max(0, currentPacketsLost - previous.packetsLost)
                   : 0;
-                previousPeerStatsRef.current.set(participant.id, {
+                previousPeerStatsRef.current.set(key, {
                   at: now,
                   bytesSent,
                   packetsReceived: currentPacketsReceived,
@@ -1627,10 +1705,12 @@ export default function LiveMediaRoom({
                 const poorConnection = (roundTripMs !== null && roundTripMs > 600) ||
                   (packetLossPercent !== null && packetLossPercent >= 5);
                 const quality = { roundTripMs, packetLossPercent, videoBitrateKbps, resolution, poorConnection };
-                setDebugPeerQuality((current) => ({ ...current, [participant.id]: quality }));
+                if (direction === incomingDirection) {
+                  setDebugPeerQuality((current) => ({ ...current, [participant.id]: quality }));
+                }
                 const senderTrack = peerState.videoSender?.track || null;
                 if (roundTripMs !== null || packetLossPercent !== null) {
-                  if (!isTeacher) {
+                  if (!isTeacher && direction === "s2t") {
                     if (poorConnection) {
                       poorCameraPeersRef.current.add(participant.id);
                       void setCameraCaptureQuality(true);
@@ -1641,13 +1721,13 @@ export default function LiveMediaRoom({
                   }
                   if (poorConnection) {
                     goodConnectionSamples = 0;
-                    if (peerState.screenBitrate !== 500_000) {
+                    if (peerState.screenSender && peerState.screenBitrate !== 500_000) {
                       peerState.screenBitrate = 500_000;
                       if (peerState.screenSender) {
                         void setSenderBitrate(peerState.screenSender, peerState.screenBitrate, "screen");
                       }
                     }
-                    if (!isTeacher && currentVideoBitrate !== 180_000) {
+                    if (!isTeacher && direction === "s2t" && currentVideoBitrate !== 180_000) {
                       currentVideoBitrate = 180_000;
                       if (peerState.videoSender) {
                         void setSenderBitrate(peerState.videoSender, currentVideoBitrate, "student camera");
@@ -1656,13 +1736,13 @@ export default function LiveMediaRoom({
                   } else {
                     goodConnectionSamples += 1;
                     if (goodConnectionSamples >= 2) {
-                      if (peerState.screenBitrate !== 1_500_000) {
+                      if (peerState.screenSender && peerState.screenBitrate !== 1_500_000) {
                         peerState.screenBitrate = 1_500_000;
                         if (peerState.screenSender) {
                           void setSenderBitrate(peerState.screenSender, peerState.screenBitrate, "screen");
                         }
                       }
-                      if (!isTeacher && currentVideoBitrate !== 350_000) {
+                      if (!isTeacher && direction === "s2t" && currentVideoBitrate !== 350_000) {
                         currentVideoBitrate = 350_000;
                         if (peerState.videoSender) {
                           void setSenderBitrate(peerState.videoSender, currentVideoBitrate, "student camera");
@@ -1671,12 +1751,15 @@ export default function LiveMediaRoom({
                     }
                   }
                 }
-                if (poorConnection) logMedia("poor peer connection", { participantId: participant.id, ...quality });
+                if (poorConnection) {
+                  logMedia("poor peer connection", { participantId: participant.id, direction, ...quality });
+                }
                 logMedia("peer RTP media stats", {
                   localParticipantId: participantIdRef.current,
                   participantId: participant.id,
+                  direction,
                   localConnectionId: peerState.connectionId,
-                  remoteConnectionId: remotePeerConnectionIdsRef.current.get(participant.id) || null,
+                  remoteConnectionId: remotePeerConnectionIdsRef.current.get(key) || null,
                   role: isTeacher ? "teacher" : "learner",
                   connectionState: connection.connectionState,
                   signalingState: connection.signalingState,
@@ -1717,7 +1800,11 @@ export default function LiveMediaRoom({
                     }),
                 });
               } catch (reason) {
-                logMedia("peer RTP stats failed", { participantId: participant.id, error: String(reason) });
+                logMedia("peer RTP stats failed", {
+                  participantId: participant.id,
+                  direction,
+                  error: String(reason),
+                });
               }
             };
             void logRtpStats();
@@ -1725,7 +1812,7 @@ export default function LiveMediaRoom({
           }
         }
         if (connection.connectionState === "connected") {
-          iceRestartingPeersRef.current.delete(participant.id);
+          iceRestartingPeersRef.current.delete(key);
           setMediaState("connected");
           setError("");
         } else if (connection.connectionState === "failed") {
@@ -1734,23 +1821,27 @@ export default function LiveMediaRoom({
         }
       };
       connection.oniceconnectionstatechange = () => {
-        setDebugPeerStates((current) => ({
-          ...current,
-          [participant.id]: {
-            connection: connection.connectionState,
-            ice: connection.iceConnectionState,
-            reconnecting: connection.iceConnectionState === "disconnected" ||
-              connection.iceConnectionState === "failed" ||
-              iceRestartingPeersRef.current.has(participant.id),
-          },
-        }));
+        if (direction === incomingDirection) {
+          setDebugPeerStates((current) => ({
+            ...current,
+            [participant.id]: {
+              connection: connection.connectionState,
+              ice: connection.iceConnectionState,
+              reconnecting: connection.iceConnectionState === "disconnected" ||
+                connection.iceConnectionState === "failed" ||
+                iceRestartingPeersRef.current.has(key),
+            },
+          }));
+        }
         logMedia("ICE connection state", {
           participantId: participant.id,
+          direction,
           state: connection.iceConnectionState,
           gatheringState: connection.iceGatheringState,
         });
-        if (connection.iceConnectionState === "connected" ||
-            connection.iceConnectionState === "completed") {
+        if (direction === incomingDirection &&
+            (connection.iceConnectionState === "connected" ||
+              connection.iceConnectionState === "completed")) {
           void logSelectedCandidatePair(connection, participant.id).then((pair) => {
             if (pair) setDebugCandidatePairs((current) => ({ ...current, [participant.id]: pair }));
           });
@@ -1767,12 +1858,13 @@ export default function LiveMediaRoom({
           void restartFailedPeer(3000);
         } else if (connection.iceConnectionState === "connected" ||
             connection.iceConnectionState === "completed") {
-          iceRestartAttemptsRef.current.delete(participant.id);
-          iceRestartingPeersRef.current.delete(participant.id);
+          iceRestartAttemptsRef.current.delete(key);
+          iceRestartingPeersRef.current.delete(key);
         }
       };
       logMedia("peer connection created", {
         participantId: participant.id,
+        direction,
         connectionId,
         iceServerCount: iceServersRef.current.length,
         hasTurnRelay: iceServersRef.current.some((server) =>
@@ -1783,6 +1875,9 @@ export default function LiveMediaRoom({
     };
 
     const attachLocalTracks = async (peerState: PeerConnectionState, remoteParticipantId: string) => {
+      if (peerState.direction !== localSendDirection) {
+        throw new Error("Local tracks cannot be attached to a receive-only connection.");
+      }
       const { videoSender, screenSender, audioSender } = getPeerSenders(peerState);
       let cameraTrack = cameraOnRef.current
         ? cameraStreamRef.current?.getVideoTracks()[0] || null
@@ -1802,11 +1897,12 @@ export default function LiveMediaRoom({
       await Promise.all([
         videoSender.replaceTrack(cameraTrack?.readyState === "live" ? cameraTrack : null),
         audioSender.replaceTrack(canPublishAudio ? microphoneTrack : null),
-        screenSender.replaceTrack(screenTrack?.readyState === "live" ? screenTrack : null),
+        screenSender?.replaceTrack(screenTrack?.readyState === "live" ? screenTrack : null),
       ]);
       logMedia("peer local senders verified", {
         localParticipantId: participantId,
         participantId: remoteParticipantId,
+        direction: peerState.direction,
         connectionId: peerState.connectionId,
         senders: peerState.connection.getSenders().map((sender) => ({
           kind: sender.track?.kind || "none",
@@ -1818,12 +1914,14 @@ export default function LiveMediaRoom({
       });
     };
 
-    const startOffer = async (participant: Participant) => {
-      if (!active || !isTeacher || participant.role !== "student" ||
-          initiatedOffersRef.current.has(participant.id)) return;
-      initiatedOffersRef.current.add(participant.id);
+    const startOffer = async (participant: Participant, direction: PeerMediaDirection) => {
+      const expectedRemoteRole = isTeacher ? "student" : "teacher";
+      const key = peerConnectionKey(participant.id, direction);
+      if (!active || direction !== localSendDirection || participant.role !== expectedRemoteRole ||
+          initiatedOffersRef.current.has(key)) return;
+      initiatedOffersRef.current.add(key);
       try {
-        const peerState = await createPeer(participant);
+        const peerState = await createPeer(participant, direction);
         await attachLocalTracks(peerState, participant.id);
         const { videoSender, screenSender } = getPeerSenders(peerState);
         const { connection } = peerState;
@@ -1831,6 +1929,7 @@ export default function LiveMediaRoom({
         peerState.pendingNegotiationId = negotiationId;
         logMedia("offer creation started", {
           participantId: participant.id,
+          direction,
           connectionId: peerState.connectionId,
           signalingState: connection.signalingState,
           transceivers: connection.getTransceivers().map((transceiver) => ({
@@ -1850,6 +1949,7 @@ export default function LiveMediaRoom({
         if (!connection.localDescription) throw new Error("The browser could not create a media offer.");
         logMedia("offer created", {
           participantId: participant.id,
+          direction,
           connectionId: peerState.connectionId,
           sdpLength: connection.localDescription.sdp?.length || 0,
           sdp: connection.localDescription.sdp,
@@ -1859,6 +1959,7 @@ export default function LiveMediaRoom({
         });
         await sendSignal(
           participant.id,
+          direction,
           "offer",
           {
             ...addVideoSourceLabels(
@@ -1872,24 +1973,30 @@ export default function LiveMediaRoom({
           },
         );
       } catch (reason) {
-        const peerState = peerConnectionsRef.current.get(participant.id);
+        const peerState = peerConnectionsRef.current.get(key);
         if (peerState) peerState.pendingNegotiationId = null;
-        initiatedOffersRef.current.delete(participant.id);
+        initiatedOffersRef.current.delete(key);
         throw reason;
       }
     };
 
-    const flushCandidates = async (peerId: string, connection: RTCPeerConnection) => {
-      const pending = pendingCandidatesRef.current.get(peerId) || [];
-      const remoteConnectionId = remotePeerConnectionIdsRef.current.get(peerId);
+    const flushCandidates = async (
+      peerId: string,
+      direction: PeerMediaDirection,
+      connection: RTCPeerConnection,
+    ) => {
+      const key = peerConnectionKey(peerId, direction);
+      const pending = pendingCandidatesRef.current.get(key) || [];
+      const remoteConnectionId = remotePeerConnectionIdsRef.current.get(key);
       const applicable = pending.filter((entry) =>
         !entry.peerConnectionId || entry.peerConnectionId === remoteConnectionId);
       const deferred = pending.filter((entry) =>
         entry.peerConnectionId && entry.peerConnectionId !== remoteConnectionId);
-      if (deferred.length) pendingCandidatesRef.current.set(peerId, deferred);
-      else pendingCandidatesRef.current.delete(peerId);
+      if (deferred.length) pendingCandidatesRef.current.set(key, deferred);
+      else pendingCandidatesRef.current.delete(key);
       logMedia("queued ICE candidates flushed", {
         participantId: peerId,
+        direction,
         count: applicable.length,
         deferredCandidateCount: deferred.length,
         remoteConnectionId: remoteConnectionId || null,
@@ -1902,28 +2009,45 @@ export default function LiveMediaRoom({
       if (!active) return;
       const participant = peerProfilesRef.current.get(signal.fromParticipantId);
       if (!participant) return;
-      if (signal.type === "offer" && (isTeacher || participant.role !== "teacher")) {
-        logMedia("offer ignored because only the teacher may offer", {
+      const payload = signal.payload;
+      const direction = (payload as { direction?: unknown }).direction;
+      if (direction !== "t2s" && direction !== "s2t") {
+        logMedia("signaling message ignored because its direction is missing or invalid", {
           participantId: participant.id,
+          type: signal.type,
+          direction,
+        });
+        return;
+      }
+      const peerDirection = direction as PeerMediaDirection;
+      const key = peerConnectionKey(participant.id, peerDirection);
+      const expectedRemoteRole = isTeacher ? "student" : "teacher";
+      if (participant.role !== expectedRemoteRole ||
+          (signal.type === "offer" && peerDirection !== incomingDirection) ||
+          (signal.type === "answer" && peerDirection !== localSendDirection)) {
+        logMedia("signaling message ignored because its direction does not match the peer", {
+          participantId: participant.id,
+          type: signal.type,
+          direction: peerDirection,
           localRole: isTeacher ? "teacher" : "student",
           remoteRole: participant.role,
         });
         return;
       }
-      const payload = signal.payload;
       const remoteConnectionId = typeof (payload as { peerConnectionId?: unknown }).peerConnectionId === "string"
         ? (payload as { peerConnectionId: string }).peerConnectionId
         : undefined;
       const negotiationId = typeof (payload as { negotiationId?: unknown }).negotiationId === "string"
         ? (payload as { negotiationId: string }).negotiationId
         : undefined;
-      const knownRemoteConnectionId = remotePeerConnectionIdsRef.current.get(participant.id);
-      let peerState = peerConnectionsRef.current.get(participant.id);
+      const knownRemoteConnectionId = remotePeerConnectionIdsRef.current.get(key);
+      let peerState = peerConnectionsRef.current.get(key);
 
       if (signal.type === "answer" &&
           peerState?.connection.signalingState !== "have-local-offer") {
         logMedia("unsolicited or stale answer ignored", {
           participantId: participant.id,
+          direction: peerDirection,
           remoteConnectionId: remoteConnectionId || null,
           negotiationId: negotiationId || null,
           pendingNegotiationId: peerState?.pendingNegotiationId || null,
@@ -1935,12 +2059,13 @@ export default function LiveMediaRoom({
       if (signal.type === "candidate" && remoteConnectionId &&
           (knownRemoteConnectionId !== remoteConnectionId ||
             (!knownRemoteConnectionId && peerState?.connection.remoteDescription))) {
-        const pending = pendingCandidatesRef.current.get(participant.id) || [];
+        const pending = pendingCandidatesRef.current.get(key) || [];
         pending.push({ candidate: payload as RTCIceCandidateInit, peerConnectionId: remoteConnectionId });
         if (pending.length > 128) pending.splice(0, pending.length - 128);
-        pendingCandidatesRef.current.set(participant.id, pending);
+        pendingCandidatesRef.current.set(key, pending);
         logMedia("ICE candidate queued for peer generation", {
           participantId: participant.id,
+          direction: peerDirection,
           remoteConnectionId,
           knownRemoteConnectionId,
           queueLength: pending.length,
@@ -1949,12 +2074,13 @@ export default function LiveMediaRoom({
       }
 
       if (signal.type === "candidate" && !peerState) {
-        const pending = pendingCandidatesRef.current.get(participant.id) || [];
+        const pending = pendingCandidatesRef.current.get(key) || [];
         pending.push({ candidate: payload as RTCIceCandidateInit, peerConnectionId: remoteConnectionId });
         if (pending.length > 128) pending.splice(0, pending.length - 128);
-        pendingCandidatesRef.current.set(participant.id, pending);
+        pendingCandidatesRef.current.set(key, pending);
         logMedia("remote ICE candidate queued until offer", {
           participantId: participant.id,
+          direction: peerDirection,
           remoteConnectionId: remoteConnectionId || null,
           queueLength: pending.length,
         });
@@ -1967,6 +2093,7 @@ export default function LiveMediaRoom({
             !negotiationId || peerState.pendingNegotiationId !== negotiationId)) {
         logMedia("stale peer-generation answer ignored", {
           participantId: participant.id,
+          direction: peerDirection,
           remoteConnectionId,
           knownRemoteConnectionId,
           negotiationId: negotiationId || null,
@@ -1980,6 +2107,7 @@ export default function LiveMediaRoom({
           peerState?.pendingNegotiationId !== negotiationId) {
         logMedia("stale negotiation answer ignored", {
           participantId: participant.id,
+          direction: peerDirection,
           remoteConnectionId: remoteConnectionId || null,
           negotiationId,
           pendingNegotiationId: peerState?.pendingNegotiationId || null,
@@ -1994,13 +2122,14 @@ export default function LiveMediaRoom({
           : peerState?.connection.remoteDescription));
       if (signal.type === "offer" && remoteConnectionId && remoteGenerationChanged &&
           peerState?.connection.signalingState === "stable") {
-        const pending = pendingCandidatesRef.current.get(participant.id) || [];
+        const pending = pendingCandidatesRef.current.get(key) || [];
         const matchingCandidates = pending.filter((entry) => entry.peerConnectionId === remoteConnectionId);
-        closePeer(participant.id);
-        if (matchingCandidates.length) pendingCandidatesRef.current.set(participant.id, matchingCandidates);
-        remotePeerConnectionIdsRef.current.set(participant.id, remoteConnectionId);
+        closePeer(participant.id, peerDirection);
+        if (matchingCandidates.length) pendingCandidatesRef.current.set(key, matchingCandidates);
+        remotePeerConnectionIdsRef.current.set(key, remoteConnectionId);
         logMedia("peer connection generation replaced", {
           participantId: participant.id,
+          direction: peerDirection,
           previousRemoteConnectionId: knownRemoteConnectionId,
           remoteConnectionId,
           queuedCandidateCount: matchingCandidates.length,
@@ -2008,10 +2137,11 @@ export default function LiveMediaRoom({
         peerState = undefined;
       }
 
-      peerState = peerState || await createPeer(participant);
+      peerState = peerState || await createPeer(participant, peerDirection);
       const { connection } = peerState;
       logMedia("signaling message received", {
         participantId: participant.id,
+        direction: peerDirection,
         localConnectionId: peerState.connectionId,
         remoteConnectionId: remoteConnectionId || null,
         negotiationId: negotiationId || null,
@@ -2034,12 +2164,13 @@ export default function LiveMediaRoom({
             signalingState: connection.signalingState,
           });
         } else {
-          const pending = pendingCandidatesRef.current.get(participant.id) || [];
+          const pending = pendingCandidatesRef.current.get(key) || [];
           pending.push({ candidate, peerConnectionId: remoteConnectionId });
           if (pending.length > 128) pending.splice(0, pending.length - 128);
-          pendingCandidatesRef.current.set(participant.id, pending);
+          pendingCandidatesRef.current.set(key, pending);
           logMedia("remote ICE candidate queued", {
             participantId: participant.id,
+            direction: peerDirection,
             localConnectionId: peerState.connectionId,
             remoteConnectionId: remoteConnectionId || null,
             queueLength: pending.length,
@@ -2051,17 +2182,19 @@ export default function LiveMediaRoom({
         videoSources?: Record<string, VideoTrackSource>;
       };
       if (videoSources) {
-        remoteVideoSourcesRef.current.set(participant.id, new Map(Object.entries(videoSources)));
+        remoteVideoSourcesRef.current.set(key, new Map(Object.entries(videoSources)));
         logMedia("remote video source labels received", {
           participantId: participant.id,
+          direction: peerDirection,
           videoSources,
         });
       }
       if (signal.type === "offer") {
         const collision = connection.signalingState !== "stable";
-        const polite = !isTeacher;
+        const polite = true;
         logMedia("remote offer negotiation", {
           participantId: participant.id,
+          direction: peerDirection,
           localConnectionId: peerState.connectionId,
           remoteConnectionId: remoteConnectionId || null,
           negotiationId: negotiationId || null,
@@ -2078,9 +2211,9 @@ export default function LiveMediaRoom({
           await connection.setLocalDescription({ type: "rollback" });
         }
         peerState.pendingNegotiationId = null;
-        if (remoteConnectionId) remotePeerConnectionIdsRef.current.set(participant.id, remoteConnectionId);
+        if (remoteConnectionId) remotePeerConnectionIdsRef.current.set(key, remoteConnectionId);
         if (connection.iceConnectionState === "failed") {
-          iceRestartingPeersRef.current.add(participant.id);
+          iceRestartingPeersRef.current.add(key);
         }
         await connection.setRemoteDescription(description);
         const remoteMediaSections = describeMediaSections(connection.remoteDescription?.sdp);
@@ -2088,10 +2221,11 @@ export default function LiveMediaRoom({
         if (rejectedMediaSections.length) {
           logMedia("remote offer rejected media sections", {
             participantId: participant.id,
+            direction: peerDirection,
             remoteConnectionId: remoteConnectionId || null,
             sections: rejectedMediaSections,
           });
-          throw new Error("The teacher offer contains a rejected media section.");
+          throw new Error("The remote offer contains a rejected media section.");
         }
         const transceivers = connection.getTransceivers();
         const videoTransceivers = transceivers.filter((transceiver) =>
@@ -2100,24 +2234,23 @@ export default function LiveMediaRoom({
           transceiver.receiver.track.kind === "audio");
         const cameraTransceiver = videoTransceivers.find((transceiver) =>
           transceiver.mid && videoSources?.[transceiver.mid] === "camera") || videoTransceivers[0];
-        const screenTransceiver = videoTransceivers.find((transceiver) =>
-          transceiver !== cameraTransceiver &&
-          transceiver.mid && videoSources?.[transceiver.mid] === "screen") ||
-          videoTransceivers.find((transceiver) => transceiver !== cameraTransceiver);
-        if (!cameraTransceiver || !screenTransceiver || !audioTransceiver) {
-          throw new Error("The teacher offer is missing an audio, camera, or screen transceiver.");
+        const screenTransceiver = peerDirection === "t2s"
+          ? videoTransceivers.find((transceiver) =>
+              transceiver !== cameraTransceiver &&
+              transceiver.mid && videoSources?.[transceiver.mid] === "screen") ||
+            videoTransceivers.find((transceiver) => transceiver !== cameraTransceiver)
+          : null;
+        if (!cameraTransceiver || (peerDirection === "t2s" && !screenTransceiver) || !audioTransceiver) {
+          throw new Error("The remote offer is missing a required audio or video transceiver.");
         }
-        peerState.videoSender = cameraTransceiver.sender;
-        peerState.screenSender = screenTransceiver.sender;
-        peerState.audioSender = audioTransceiver.sender;
         for (const transceiver of connection.getTransceivers()) {
           if (transceiver.receiver.track.kind === "audio" || transceiver.receiver.track.kind === "video") {
-            transceiver.direction = "sendrecv";
+            transceiver.direction = "recvonly";
           }
         }
-        await attachLocalTracks(peerState, participant.id);
         logMedia("remote offer applied", {
           participantId: participant.id,
+          direction: peerDirection,
           localConnectionId: peerState.connectionId,
           remoteConnectionId: remoteConnectionId || null,
           signalingState: connection.signalingState,
@@ -2132,13 +2265,13 @@ export default function LiveMediaRoom({
             receiverTrack: describeTrack(transceiver.receiver.track),
           })),
         });
-        await flushCandidates(participant.id, connection);
+        await flushCandidates(participant.id, peerDirection, connection);
         const answer = await connection.createAnswer();
         await connection.setLocalDescription(answer);
         if (!connection.localDescription) throw new Error("The browser could not create a media answer.");
-        const { videoSender, screenSender } = getPeerSenders(peerState);
         logMedia("answer created", {
           participantId: participant.id,
+          direction: peerDirection,
           localConnectionId: peerState.connectionId,
           sdpLength: connection.localDescription.sdp?.length || 0,
           sdp: connection.localDescription.sdp,
@@ -2156,24 +2289,20 @@ export default function LiveMediaRoom({
         });
         await sendSignal(
           participant.id,
+          peerDirection,
           "answer",
           {
-            ...addVideoSourceLabels(
-              connection,
-              videoSender,
-              screenSender,
-              connection.localDescription.toJSON(),
-            ),
+            ...connection.localDescription.toJSON(),
             peerConnectionId: peerState.connectionId,
             negotiationId,
           },
         );
       } else {
-        if (remoteConnectionId) remotePeerConnectionIdsRef.current.set(participant.id, remoteConnectionId);
-        await attachLocalTracks(peerState, participant.id);
+        if (remoteConnectionId) remotePeerConnectionIdsRef.current.set(key, remoteConnectionId);
         await connection.setRemoteDescription(description);
         logMedia("remote answer applied", {
           participantId: participant.id,
+          direction: peerDirection,
           localConnectionId: peerState.connectionId,
           remoteConnectionId: remoteConnectionId || null,
           signalingState: connection.signalingState,
@@ -2182,7 +2311,7 @@ export default function LiveMediaRoom({
           mediaSections: describeMediaSections(connection.remoteDescription?.sdp),
           videoSections: describeVideoSections(connection.remoteDescription?.sdp),
         });
-        await flushCandidates(participant.id, connection);
+        await flushCandidates(participant.id, peerDirection, connection);
         peerState.pendingNegotiationId = null;
       }
     };
@@ -2240,12 +2369,17 @@ export default function LiveMediaRoom({
         const activePeerIds = new Set(
           result.participants.filter((participant) => participant.id !== participantId).map((participant) => participant.id),
         );
-        for (const peerId of peerConnectionsRef.current.keys()) {
-          if (!activePeerIds.has(peerId)) closePeer(peerId);
+        const inactivePeerIds = new Set(
+          [...peerConnectionsRef.current.values()]
+            .map((peer) => peer.participantId)
+            .filter((peerId) => !activePeerIds.has(peerId)),
+        );
+        for (const peerId of inactivePeerIds) {
+          closePeer(peerId);
         }
         for (const participant of result.participants) {
           if (!active) return;
-          if (participant.id !== participantId) await startOffer(participant);
+          if (participant.id !== participantId) await startOffer(participant, localSendDirection);
         }
         for (const signal of result.signals) await receiveSignal(signal);
         if (!active) return;
@@ -2321,7 +2455,9 @@ export default function LiveMediaRoom({
       if (heartbeatTimer !== undefined) window.clearInterval(heartbeatTimer);
       if (pollTimer !== undefined) window.clearTimeout(pollTimer);
       heartbeatRef.current = null;
-      for (const peerId of peerConnectionsRef.current.keys()) closePeer(peerId);
+      for (const peer of [...peerConnectionsRef.current.values()]) {
+        closePeer(peer.participantId, peer.direction);
+      }
       peerConnectionsRef.current.clear();
       peerProfilesRef.current.clear();
       setParticipants([]);
@@ -2350,8 +2486,9 @@ export default function LiveMediaRoom({
       if (enabled && !track) throw new Error("No camera was found.");
       if (track) track.enabled = enabled;
       try {
-        await Promise.all([...peerConnectionsRef.current.values()].map((peer) =>
-          peer.videoSender?.replaceTrack(enabled ? track || null : null)));
+        await Promise.all([...peerConnectionsRef.current.values()]
+          .filter((peer) => peer.direction === localSendDirection)
+          .map((peer) => peer.videoSender?.replaceTrack(enabled ? track || null : null)));
       } catch (reason) {
         logMedia("local video track publication failed", {
           action: enabled ? "enable" : "disable",
@@ -2366,7 +2503,8 @@ export default function LiveMediaRoom({
       setCameraError("");
       logMedia(enabled ? "camera published" : "camera unpublished", {
         tracks: describeTracks(enabled && track ? new MediaStream([track]) : null),
-        peers: peerConnectionsRef.current.size,
+        peers: [...peerConnectionsRef.current.values()]
+          .filter((peer) => peer.direction === localSendDirection).length,
       });
       setError("");
     } catch (reason) {
@@ -2389,9 +2527,12 @@ export default function LiveMediaRoom({
     screenOnRef.current = false;
     setScreenOn(false);
     try {
-      await Promise.all([...peerConnectionsRef.current.values()].map(({ screenSender }) =>
-        screenSender?.replaceTrack(null)));
-      logMedia("local screen track unpublished", { peers: peerConnectionsRef.current.size });
+      await Promise.all([...peerConnectionsRef.current.values()]
+        .filter((peer) => peer.direction === "t2s")
+        .map(({ screenSender }) => screenSender?.replaceTrack(null)));
+      logMedia("local screen track unpublished", {
+        peers: [...peerConnectionsRef.current.values()].filter((peer) => peer.direction === "t2s").length,
+      });
     } catch (reason) {
       logMedia("local screen track unpublication failed", { error: mediaError(reason, "Screen sharing could not stop.") });
       throw reason;
@@ -2407,12 +2548,14 @@ export default function LiveMediaRoom({
       if (!videoTrack) throw new Error("Choose a screen or window to share.");
       screenStreamRef.current = stream;
       try {
-        await Promise.all([...peerConnectionsRef.current.values()].map(async (peer) => {
-          peer.screenBitrate = 1_500_000;
-          if (!peer.screenSender) return;
-          await peer.screenSender.replaceTrack(videoTrack);
-          await setSenderBitrate(peer.screenSender, peer.screenBitrate, "screen");
-        }));
+        await Promise.all([...peerConnectionsRef.current.values()]
+          .filter((peer) => peer.direction === "t2s")
+          .map(async (peer) => {
+            peer.screenBitrate = 1_500_000;
+            if (!peer.screenSender) return;
+            await peer.screenSender.replaceTrack(videoTrack);
+            await setSenderBitrate(peer.screenSender, peer.screenBitrate, "screen");
+          }));
       } catch (reason) {
         logMedia("local screen track publication failed", {
           tracks: describeTracks(stream),
@@ -2423,7 +2566,10 @@ export default function LiveMediaRoom({
       videoTrack.addEventListener("ended", () => void stopScreenShare(), { once: true });
       screenOnRef.current = true;
       setScreenOn(true);
-      logMedia("local screen track published", { tracks: describeTracks(stream), peers: peerConnectionsRef.current.size });
+      logMedia("local screen track published", {
+        tracks: describeTracks(stream),
+        peers: [...peerConnectionsRef.current.values()].filter((peer) => peer.direction === "t2s").length,
+      });
       await heartbeatRef.current?.();
       setError("");
     } catch (reason) {
@@ -2575,7 +2721,9 @@ export default function LiveMediaRoom({
     ...participants
       .filter((participant) => participant.id !== participantIdRef.current)
       .map((participant) => {
-        const peer = peerConnectionsRef.current.get(participant.id)?.connection;
+        const peer = peerConnectionsRef.current.get(
+          peerConnectionKey(participant.id, incomingDirection),
+        )?.connection;
         const streams = remoteMedia
           .filter((entry) => entry.participantId === participant.id)
           .map((entry) => entry.stream);
