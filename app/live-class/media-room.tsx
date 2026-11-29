@@ -72,11 +72,19 @@ interface PeerConnectionState {
   connectionId: string;
   pendingNegotiationId: string | null;
   connection: RTCPeerConnection;
-  videoSender: RTCRtpSender;
-  screenSender: RTCRtpSender;
-  audioSender: RTCRtpSender;
+  videoSender: RTCRtpSender | null;
+  screenSender: RTCRtpSender | null;
+  audioSender: RTCRtpSender | null;
   statsTimer: number | null;
   screenBitrate: number;
+}
+
+function getPeerSenders(peerState: PeerConnectionState) {
+  const { videoSender, screenSender, audioSender } = peerState;
+  if (!videoSender || !screenSender || !audioSender) {
+    throw new Error("Media transceivers are not ready for this peer connection.");
+  }
+  return { videoSender, screenSender, audioSender };
 }
 
 interface LiveMediaRoomProps {
@@ -160,6 +168,33 @@ function describeVideoSections(sdp: string | undefined) {
         active: port > 0 && (direction === "sendrecv" || direction === "sendonly"),
       };
     });
+}
+
+function describeMediaSections(sdp: string | undefined) {
+  if (!sdp) return [];
+  const sections: string[][] = [];
+  let sessionDirection: string | undefined;
+  for (const line of sdp.split(/\r?\n/)) {
+    if (line.startsWith("m=")) sections.push([line]);
+    else if (sections.length) sections[sections.length - 1].push(line);
+    else if (/^a=(sendrecv|sendonly|recvonly|inactive)$/.test(line)) sessionDirection = line.slice(2);
+  }
+  return sections
+    .map((section) => {
+      const match = section[0].match(/^m=(audio|video)\s+(\d+)/);
+      if (!match) return null;
+      const port = Number(match[2]);
+      const direction = section.find((line) => /^a=(sendrecv|sendonly|recvonly|inactive)$/.test(line))
+        ?.slice(2) || sessionDirection || "sendrecv";
+      return {
+        kind: match[1],
+        mid: section.find((line) => line.startsWith("a=mid:"))?.slice(6) || null,
+        port,
+        portZero: port === 0,
+        direction,
+      };
+    })
+    .filter((section): section is NonNullable<typeof section> => section !== null);
 }
 
 function describeTracks(stream: MediaStream | null) {
@@ -729,7 +764,7 @@ export default function LiveMediaRoom({
     track.enabled = shouldPublish;
     try {
       await Promise.all([...peerConnectionsRef.current.values()].map(({ audioSender }) =>
-        audioSender.replaceTrack(shouldPublish ? track : null)));
+        audioSender?.replaceTrack(shouldPublish ? track : null)));
     } catch (reason) {
       logMedia("local audio track publication failed", {
         tracks: describeTracks(new MediaStream([track])),
@@ -1237,12 +1272,18 @@ export default function LiveMediaRoom({
         iceTransportPolicy: "all",
       });
       const connectionId = crypto.randomUUID();
-      const videoTransceiver = connection.addTransceiver("video", { direction: "sendrecv" });
-      const screenTransceiver = connection.addTransceiver("video", { direction: "sendrecv" });
-      const audioTransceiver = connection.addTransceiver("audio", { direction: "sendrecv" });
-      const currentVideo = cameraOnRef.current ? camera?.getVideoTracks()[0] || null : null;
-      const currentScreen = screenStreamRef.current?.getVideoTracks()[0] || null;
-      const currentAudio = (isTeacher || microphoneAllowedRef.current) && microphoneOnRef.current
+      const videoTransceiver = isTeacher
+        ? connection.addTransceiver("video", { direction: "sendrecv" })
+        : null;
+      const screenTransceiver = isTeacher
+        ? connection.addTransceiver("video", { direction: "sendrecv" })
+        : null;
+      const audioTransceiver = isTeacher
+        ? connection.addTransceiver("audio", { direction: "sendrecv" })
+        : null;
+      const currentVideo = isTeacher && cameraOnRef.current ? camera?.getVideoTracks()[0] || null : null;
+      const currentScreen = isTeacher ? screenStreamRef.current?.getVideoTracks()[0] || null : null;
+      const currentAudio = isTeacher && microphoneOnRef.current
         ? microphone?.getAudioTracks()[0] || null
         : null;
       logMedia("peer transceivers created", {
@@ -1251,8 +1292,10 @@ export default function LiveMediaRoom({
         transceivers: connection.getTransceivers().map((transceiver) => ({
           kind: transceiver.receiver.track.kind,
           direction: transceiver.direction,
+          currentDirection: transceiver.currentDirection,
           mid: transceiver.mid,
           senderTrack: describeTrack(transceiver.sender.track),
+          receiverTrack: describeTrack(transceiver.receiver.track),
         })),
         senders: connection.getSenders().map((sender) => ({
           kind: sender.track?.kind || "none",
@@ -1263,40 +1306,43 @@ export default function LiveMediaRoom({
           screen: describeTrack(currentScreen),
           audio: describeTrack(currentAudio),
         },
+        waitingForRemoteOfferTransceivers: !isTeacher,
       });
-      try {
-        await videoTransceiver.sender.replaceTrack(currentVideo || null);
-        logMedia("local video track published", { participantId: participant.id, tracks: describeTracks(camera) });
-        await setSenderBitrate(videoTransceiver.sender, isTeacher ? 900_000 : 350_000, "camera");
-        await screenTransceiver.sender.replaceTrack(currentScreen);
-        logMedia("local screen track published", { participantId: participant.id, tracks: describeTracks(screenStreamRef.current) });
-        await setSenderBitrate(screenTransceiver.sender, 1_500_000, "screen");
-        await audioTransceiver.sender.replaceTrack(currentAudio || null);
-        await setSenderBitrate(audioTransceiver.sender, 64_000, "microphone");
-        logMedia("local audio track published", { participantId: participant.id, tracks: describeTracks(microphone) });
-      } catch (reason) {
-        logMedia("local track publication failed", {
+      if (videoTransceiver && screenTransceiver && audioTransceiver) {
+        try {
+          await videoTransceiver.sender.replaceTrack(currentVideo);
+          logMedia("local video track published", { participantId: participant.id, tracks: describeTracks(camera) });
+          await setSenderBitrate(videoTransceiver.sender, 900_000, "camera");
+          await screenTransceiver.sender.replaceTrack(currentScreen);
+          logMedia("local screen track published", { participantId: participant.id, tracks: describeTracks(screenStreamRef.current) });
+          await setSenderBitrate(screenTransceiver.sender, 1_500_000, "screen");
+          await audioTransceiver.sender.replaceTrack(currentAudio);
+          await setSenderBitrate(audioTransceiver.sender, 64_000, "microphone");
+          logMedia("local audio track published", { participantId: participant.id, tracks: describeTracks(microphone) });
+        } catch (reason) {
+          logMedia("local track publication failed", {
+            participantId: participant.id,
+            videoTrackId: currentVideo?.id || null,
+            screenTrackId: currentScreen?.id || null,
+            audioTrackId: currentAudio?.id || null,
+            error: mediaError(reason, "A local media track could not be published."),
+          });
+          throw reason;
+        }
+        logMedia("tracks published", {
           participantId: participant.id,
-          videoTrackId: currentVideo?.id || null,
-          screenTrackId: currentScreen?.id || null,
-          audioTrackId: currentAudio?.id || null,
-          error: mediaError(reason, "A local media track could not be published."),
+          video: describeTracks(currentVideo ? new MediaStream([currentVideo]) : null),
+          screen: describeTracks(currentScreen ? new MediaStream([currentScreen]) : null),
+          audio: describeTracks(currentAudio ? new MediaStream([currentAudio]) : null),
         });
-        throw reason;
       }
-      logMedia("tracks published", {
-        participantId: participant.id,
-        video: describeTracks(currentVideo ? new MediaStream([currentVideo]) : null),
-        screen: describeTracks(currentScreen ? new MediaStream([currentScreen]) : null),
-        audio: describeTracks(currentAudio ? new MediaStream([currentAudio]) : null),
-      });
       const peerState: PeerConnectionState = {
         connectionId,
         pendingNegotiationId: null,
         connection,
-        videoSender: videoTransceiver.sender,
-        screenSender: screenTransceiver.sender,
-        audioSender: audioTransceiver.sender,
+        videoSender: videoTransceiver?.sender || null,
+        screenSender: screenTransceiver?.sender || null,
+        audioSender: audioTransceiver?.sender || null,
         statsTimer: null,
         screenBitrate: 1_500_000,
       };
@@ -1323,7 +1369,7 @@ export default function LiveMediaRoom({
       const restartFailedPeer = (minimumDelay = 0) => {
         if ((connection.iceConnectionState !== "failed" &&
             connection.iceConnectionState !== "disconnected") ||
-            participantId.localeCompare(participant.id) >= 0 ||
+            !isTeacher ||
             iceRestartingPeersRef.current.has(participant.id) ||
             iceRestartTimersRef.current.has(participant.id)) return;
         const attempt = iceRestartAttemptsRef.current.get(participant.id) || 0;
@@ -1348,6 +1394,7 @@ export default function LiveMediaRoom({
           void (async () => {
             try {
               await attachLocalTracks(peerState, participant.id);
+              const { videoSender, screenSender } = getPeerSenders(peerState);
               connection.restartIce();
               const negotiationId = crypto.randomUUID();
               peerState.pendingNegotiationId = negotiationId;
@@ -1361,6 +1408,7 @@ export default function LiveMediaRoom({
                 signalingState: connection.signalingState,
                 sdpLength: connection.localDescription.sdp?.length || 0,
                 sdp: connection.localDescription.sdp,
+                mediaSections: describeMediaSections(connection.localDescription.sdp),
                 videoSections: describeVideoSections(connection.localDescription.sdp),
               });
               await sendSignal(
@@ -1369,8 +1417,8 @@ export default function LiveMediaRoom({
                 {
                   ...addVideoSourceLabels(
                     connection,
-                    peerState.videoSender,
-                    peerState.screenSender,
+                    videoSender,
+                    screenSender,
                     connection.localDescription.toJSON(),
                   ),
                   peerConnectionId: peerState.connectionId,
@@ -1580,7 +1628,7 @@ export default function LiveMediaRoom({
                   (packetLossPercent !== null && packetLossPercent >= 5);
                 const quality = { roundTripMs, packetLossPercent, videoBitrateKbps, resolution, poorConnection };
                 setDebugPeerQuality((current) => ({ ...current, [participant.id]: quality }));
-                const senderTrack = peerState.videoSender.track;
+                const senderTrack = peerState.videoSender?.track || null;
                 if (roundTripMs !== null || packetLossPercent !== null) {
                   if (!isTeacher) {
                     if (poorConnection) {
@@ -1595,22 +1643,30 @@ export default function LiveMediaRoom({
                     goodConnectionSamples = 0;
                     if (peerState.screenBitrate !== 500_000) {
                       peerState.screenBitrate = 500_000;
-                      void setSenderBitrate(peerState.screenSender, peerState.screenBitrate, "screen");
+                      if (peerState.screenSender) {
+                        void setSenderBitrate(peerState.screenSender, peerState.screenBitrate, "screen");
+                      }
                     }
                     if (!isTeacher && currentVideoBitrate !== 180_000) {
                       currentVideoBitrate = 180_000;
-                      void setSenderBitrate(peerState.videoSender, currentVideoBitrate, "student camera");
+                      if (peerState.videoSender) {
+                        void setSenderBitrate(peerState.videoSender, currentVideoBitrate, "student camera");
+                      }
                     }
                   } else {
                     goodConnectionSamples += 1;
                     if (goodConnectionSamples >= 2) {
                       if (peerState.screenBitrate !== 1_500_000) {
                         peerState.screenBitrate = 1_500_000;
-                        void setSenderBitrate(peerState.screenSender, peerState.screenBitrate, "screen");
+                        if (peerState.screenSender) {
+                          void setSenderBitrate(peerState.screenSender, peerState.screenBitrate, "screen");
+                        }
                       }
                       if (!isTeacher && currentVideoBitrate !== 350_000) {
                         currentVideoBitrate = 350_000;
-                        void setSenderBitrate(peerState.videoSender, currentVideoBitrate, "student camera");
+                        if (peerState.videoSender) {
+                          void setSenderBitrate(peerState.videoSender, currentVideoBitrate, "student camera");
+                        }
                       }
                     }
                   }
@@ -1727,6 +1783,7 @@ export default function LiveMediaRoom({
     };
 
     const attachLocalTracks = async (peerState: PeerConnectionState, remoteParticipantId: string) => {
+      const { videoSender, screenSender, audioSender } = getPeerSenders(peerState);
       let cameraTrack = cameraOnRef.current
         ? cameraStreamRef.current?.getVideoTracks()[0] || null
         : null;
@@ -1743,9 +1800,9 @@ export default function LiveMediaRoom({
       if (microphoneTrack) microphoneTrack.enabled = canPublishAudio;
       const screenTrack = screenStreamRef.current?.getVideoTracks()[0] || null;
       await Promise.all([
-        peerState.videoSender.replaceTrack(cameraTrack?.readyState === "live" ? cameraTrack : null),
-        peerState.audioSender.replaceTrack(canPublishAudio ? microphoneTrack : null),
-        peerState.screenSender.replaceTrack(screenTrack?.readyState === "live" ? screenTrack : null),
+        videoSender.replaceTrack(cameraTrack?.readyState === "live" ? cameraTrack : null),
+        audioSender.replaceTrack(canPublishAudio ? microphoneTrack : null),
+        screenSender.replaceTrack(screenTrack?.readyState === "live" ? screenTrack : null),
       ]);
       logMedia("peer local senders verified", {
         localParticipantId: participantId,
@@ -1762,12 +1819,13 @@ export default function LiveMediaRoom({
     };
 
     const startOffer = async (participant: Participant) => {
-      if (!active || participantId.localeCompare(participant.id) >= 0 ||
+      if (!active || !isTeacher || participant.role !== "student" ||
           initiatedOffersRef.current.has(participant.id)) return;
       initiatedOffersRef.current.add(participant.id);
       try {
         const peerState = await createPeer(participant);
         await attachLocalTracks(peerState, participant.id);
+        const { videoSender, screenSender } = getPeerSenders(peerState);
         const { connection } = peerState;
         const negotiationId = crypto.randomUUID();
         peerState.pendingNegotiationId = negotiationId;
@@ -1778,7 +1836,9 @@ export default function LiveMediaRoom({
           transceivers: connection.getTransceivers().map((transceiver) => ({
             kind: transceiver.receiver.track.kind,
             direction: transceiver.direction,
+            currentDirection: transceiver.currentDirection,
             senderTrack: describeTrack(transceiver.sender.track),
+            receiverTrack: describeTrack(transceiver.receiver.track),
           })),
           senders: connection.getSenders().map((sender) => ({
             kind: sender.track?.kind || "none",
@@ -1793,6 +1853,7 @@ export default function LiveMediaRoom({
           connectionId: peerState.connectionId,
           sdpLength: connection.localDescription.sdp?.length || 0,
           sdp: connection.localDescription.sdp,
+          mediaSections: describeMediaSections(connection.localDescription.sdp),
           signalingState: connection.signalingState,
           videoSections: describeVideoSections(connection.localDescription.sdp),
         });
@@ -1802,8 +1863,8 @@ export default function LiveMediaRoom({
           {
             ...addVideoSourceLabels(
               connection,
-              peerState.videoSender,
-              peerState.screenSender,
+              videoSender,
+              screenSender,
               connection.localDescription.toJSON(),
             ),
             peerConnectionId: peerState.connectionId,
@@ -1841,6 +1902,14 @@ export default function LiveMediaRoom({
       if (!active) return;
       const participant = peerProfilesRef.current.get(signal.fromParticipantId);
       if (!participant) return;
+      if (signal.type === "offer" && (isTeacher || participant.role !== "teacher")) {
+        logMedia("offer ignored because only the teacher may offer", {
+          participantId: participant.id,
+          localRole: isTeacher ? "teacher" : "student",
+          remoteRole: participant.role,
+        });
+        return;
+      }
       const payload = signal.payload;
       const remoteConnectionId = typeof (payload as { peerConnectionId?: unknown }).peerConnectionId === "string"
         ? (payload as { peerConnectionId: string }).peerConnectionId
@@ -1874,6 +1943,19 @@ export default function LiveMediaRoom({
           participantId: participant.id,
           remoteConnectionId,
           knownRemoteConnectionId,
+          queueLength: pending.length,
+        });
+        return;
+      }
+
+      if (signal.type === "candidate" && !peerState) {
+        const pending = pendingCandidatesRef.current.get(participant.id) || [];
+        pending.push({ candidate: payload as RTCIceCandidateInit, peerConnectionId: remoteConnectionId });
+        if (pending.length > 128) pending.splice(0, pending.length - 128);
+        pendingCandidatesRef.current.set(participant.id, pending);
+        logMedia("remote ICE candidate queued until offer", {
+          participantId: participant.id,
+          remoteConnectionId: remoteConnectionId || null,
           queueLength: pending.length,
         });
         return;
@@ -1977,7 +2059,7 @@ export default function LiveMediaRoom({
       }
       if (signal.type === "offer") {
         const collision = connection.signalingState !== "stable";
-        const polite = participantId.localeCompare(participant.id) > 0;
+        const polite = !isTeacher;
         logMedia("remote offer negotiation", {
           participantId: participant.id,
           localConnectionId: peerState.connectionId,
@@ -1988,6 +2070,7 @@ export default function LiveMediaRoom({
           signalingState: connection.signalingState,
           sdpLength: description.sdp?.length || 0,
           sdp: description.sdp,
+          mediaSections: describeMediaSections(description.sdp),
           videoSections: describeVideoSections(description.sdp),
         });
         if (collision && !polite) return;
@@ -1996,36 +2079,80 @@ export default function LiveMediaRoom({
         }
         peerState.pendingNegotiationId = null;
         if (remoteConnectionId) remotePeerConnectionIdsRef.current.set(participant.id, remoteConnectionId);
-        await attachLocalTracks(peerState, participant.id);
         if (connection.iceConnectionState === "failed") {
           iceRestartingPeersRef.current.add(participant.id);
         }
         await connection.setRemoteDescription(description);
+        const remoteMediaSections = describeMediaSections(connection.remoteDescription?.sdp);
+        const rejectedMediaSections = remoteMediaSections.filter((section) => section.portZero);
+        if (rejectedMediaSections.length) {
+          logMedia("remote offer rejected media sections", {
+            participantId: participant.id,
+            remoteConnectionId: remoteConnectionId || null,
+            sections: rejectedMediaSections,
+          });
+          throw new Error("The teacher offer contains a rejected media section.");
+        }
+        const transceivers = connection.getTransceivers();
+        const videoTransceivers = transceivers.filter((transceiver) =>
+          transceiver.receiver.track.kind === "video");
+        const audioTransceiver = transceivers.find((transceiver) =>
+          transceiver.receiver.track.kind === "audio");
+        const cameraTransceiver = videoTransceivers.find((transceiver) =>
+          transceiver.mid && videoSources?.[transceiver.mid] === "camera") || videoTransceivers[0];
+        const screenTransceiver = videoTransceivers.find((transceiver) =>
+          transceiver !== cameraTransceiver &&
+          transceiver.mid && videoSources?.[transceiver.mid] === "screen") ||
+          videoTransceivers.find((transceiver) => transceiver !== cameraTransceiver);
+        if (!cameraTransceiver || !screenTransceiver || !audioTransceiver) {
+          throw new Error("The teacher offer is missing an audio, camera, or screen transceiver.");
+        }
+        peerState.videoSender = cameraTransceiver.sender;
+        peerState.screenSender = screenTransceiver.sender;
+        peerState.audioSender = audioTransceiver.sender;
+        for (const transceiver of connection.getTransceivers()) {
+          if (transceiver.receiver.track.kind === "audio" || transceiver.receiver.track.kind === "video") {
+            transceiver.direction = "sendrecv";
+          }
+        }
+        await attachLocalTracks(peerState, participant.id);
         logMedia("remote offer applied", {
           participantId: participant.id,
           localConnectionId: peerState.connectionId,
           remoteConnectionId: remoteConnectionId || null,
           signalingState: connection.signalingState,
           sdp: connection.remoteDescription?.sdp,
+          mediaSections: describeMediaSections(connection.remoteDescription?.sdp),
           videoSections: describeVideoSections(connection.remoteDescription?.sdp),
           transceivers: connection.getTransceivers().map((transceiver) => ({
             kind: transceiver.receiver.track.kind,
             direction: transceiver.direction,
             currentDirection: transceiver.currentDirection,
             senderTrack: describeTrack(transceiver.sender.track),
+            receiverTrack: describeTrack(transceiver.receiver.track),
           })),
         });
         await flushCandidates(participant.id, connection);
         const answer = await connection.createAnswer();
         await connection.setLocalDescription(answer);
         if (!connection.localDescription) throw new Error("The browser could not create a media answer.");
+        const { videoSender, screenSender } = getPeerSenders(peerState);
         logMedia("answer created", {
           participantId: participant.id,
           localConnectionId: peerState.connectionId,
           sdpLength: connection.localDescription.sdp?.length || 0,
           sdp: connection.localDescription.sdp,
           signalingState: connection.signalingState,
+          mediaSections: describeMediaSections(connection.localDescription.sdp),
           videoSections: describeVideoSections(connection.localDescription.sdp),
+          transceivers: connection.getTransceivers().map((transceiver) => ({
+            kind: transceiver.receiver.track.kind,
+            mid: transceiver.mid,
+            direction: transceiver.direction,
+            currentDirection: transceiver.currentDirection,
+            senderTrack: describeTrack(transceiver.sender.track),
+            receiverTrack: describeTrack(transceiver.receiver.track),
+          })),
         });
         await sendSignal(
           participant.id,
@@ -2033,8 +2160,8 @@ export default function LiveMediaRoom({
           {
             ...addVideoSourceLabels(
               connection,
-              peerState.videoSender,
-              peerState.screenSender,
+              videoSender,
+              screenSender,
               connection.localDescription.toJSON(),
             ),
             peerConnectionId: peerState.connectionId,
@@ -2052,6 +2179,7 @@ export default function LiveMediaRoom({
           signalingState: connection.signalingState,
           sdpLength: description.sdp?.length || 0,
           sdp: connection.remoteDescription?.sdp,
+          mediaSections: describeMediaSections(connection.remoteDescription?.sdp),
           videoSections: describeVideoSections(connection.remoteDescription?.sdp),
         });
         await flushCandidates(participant.id, connection);
@@ -2223,7 +2351,7 @@ export default function LiveMediaRoom({
       if (track) track.enabled = enabled;
       try {
         await Promise.all([...peerConnectionsRef.current.values()].map((peer) =>
-          peer.videoSender.replaceTrack(enabled ? track || null : null)));
+          peer.videoSender?.replaceTrack(enabled ? track || null : null)));
       } catch (reason) {
         logMedia("local video track publication failed", {
           action: enabled ? "enable" : "disable",
@@ -2262,7 +2390,7 @@ export default function LiveMediaRoom({
     setScreenOn(false);
     try {
       await Promise.all([...peerConnectionsRef.current.values()].map(({ screenSender }) =>
-        screenSender.replaceTrack(null)));
+        screenSender?.replaceTrack(null)));
       logMedia("local screen track unpublished", { peers: peerConnectionsRef.current.size });
     } catch (reason) {
       logMedia("local screen track unpublication failed", { error: mediaError(reason, "Screen sharing could not stop.") });
@@ -2281,6 +2409,7 @@ export default function LiveMediaRoom({
       try {
         await Promise.all([...peerConnectionsRef.current.values()].map(async (peer) => {
           peer.screenBitrate = 1_500_000;
+          if (!peer.screenSender) return;
           await peer.screenSender.replaceTrack(videoTrack);
           await setSenderBitrate(peer.screenSender, peer.screenBitrate, "screen");
         }));
