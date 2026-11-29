@@ -464,9 +464,14 @@
 }
 
 .room .chat {
-  display: grid;
-  grid-template-rows: auto minmax(130px, 1fr) auto auto;
-  min-height: 300px;
+  display: flex;
+  height: min(58vh, 620px);
+  min-height: 420px;
+  max-height: 620px;
+  flex-direction: column;
+  gap: 0;
+  padding: 0;
+  overflow: visible;
 }
 
 .room .chatHeader {
@@ -487,72 +492,367 @@
 
 .room .chatMessages {
   display: flex;
-  max-height: 300px;
-  min-height: 150px;
+  height: 100%;
+  min-height: 0;
+  max-height: none;
   flex-direction: column;
   align-items: stretch;
-  gap: 10px;
+  gap: 8px;
   overflow: auto;
-  padding: 15px 16px;
+  padding: 16px;
+  background: transparent;
+  scroll-behavior: smooth;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.room .chatMessageArea {
+  position: relative;
+  min-height: 0;
+  flex: 1;
+}
+
+.room .chatEmpty {
+  margin: auto;
+  padding: 20px;
+  color: var(--room-muted);
+  text-align: center;
 }
 
 .room .chatMessage {
+  display: flex;
   align-self: flex-start;
-  width: min(100%, 300px);
-  padding: 10px 12px;
-  border: 1px solid #edf0ea;
-  border-radius: 4px 14px 14px;
-  background: #f8f9f5;
+  width: fit-content;
+  max-width: min(100%, 460px);
+  align-items: flex-start;
+  gap: 9px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  animation: chatMessageAppear 180ms ease both;
 }
 
-.room .chatMessage strong {
+.room .chatMessageOwn {
+  align-self: flex-end;
+  flex-direction: row-reverse;
+}
+
+.room .chatMessageGrouped.chatMessageOther {
+  margin-left: 40px;
+}
+
+.room .chatMessageGrouped.chatMessageOwn {
+  margin-right: 40px;
+}
+
+.room .chatMessageContent {
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.room .chatMessageHeading {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 7px;
+  padding: 0 3px;
+}
+
+.room .chatMessageHeading strong {
+  min-width: 0;
+  overflow: hidden;
   color: #527d62;
   font-size: 0.73rem;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.room .chatMessage p {
-  margin: 4px 0 5px;
+.room .chatMessageOwn .chatMessageHeading {
+  justify-content: flex-end;
+}
+
+.room .chatTutorBadge {
+  padding: 2px 6px;
+  border: 1px solid rgba(67, 133, 106, 0.18);
+  border-radius: 999px;
+  background: rgba(67, 133, 106, 0.1);
+  color: var(--room-green);
+  font-size: 0.62rem;
+  font-weight: 700;
+}
+
+.room .chatBubble {
+  width: fit-content;
+  max-width: 100%;
+  margin: 0;
+  padding: 9px 12px;
+  border: 1px solid var(--room-line);
+  border-radius: 15px 15px 15px 4px;
+  background: var(--room-wash);
   color: var(--room-ink);
-  font-size: 0.83rem;
+  font-size: 0.9rem;
   line-height: 1.5;
   overflow-wrap: anywhere;
+}
+
+.room .chatMessageOwn .chatBubble {
+  border-color: transparent;
+  border-radius: 15px 15px 4px 15px;
+  background: #ad5327;
+  color: #fff;
+}
+
+.room .chatMessageEmojiOnly .chatBubble {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: 1.6em;
+  line-height: 1.2;
 }
 
 .room .chatMessage time {
   display: block;
   color: var(--room-muted);
   font-size: 0.65rem;
-  text-align: right;
+  line-height: 1.3;
+}
+
+.room .chatMessageOther time {
+  align-self: flex-start;
+  padding-left: 3px;
+}
+
+.room .chatMessageOwn time {
+  align-self: flex-end;
+  padding-right: 3px;
+}
+
+.room .newMessagesButton {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  z-index: 3;
+  min-height: 38px;
+  padding: 0 15px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 999px;
+  background: var(--room-ink);
+  box-shadow: 0 5px 16px rgba(0, 0, 0, 0.18);
+  color: #fff;
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 700;
+  transform: translateX(-50%);
+}
+
+.room .chatComposer {
+  flex: 0 0 auto;
+  padding: 12px 12px calc(12px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--room-line);
 }
 
 .room .chatForm {
+  position: relative;
   display: flex;
+  min-width: 0;
+  align-items: flex-end;
   gap: 8px;
-  padding: 12px;
-  border-top: 1px solid var(--room-line);
+  padding: 6px;
+  border: 1px solid var(--room-line);
+  border-radius: 24px;
+  background: var(--room-paper);
 }
 
 .room .chatInput {
   width: 100%;
   min-width: 0;
-  min-height: 42px;
-  padding: 9px 12px;
-  border: 1px solid var(--room-line);
-  border-radius: 11px;
-  background: #fbfcf9;
+  min-height: 44px;
+  max-height: 104px;
+  padding: 10px 6px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
   color: var(--room-ink);
   font: inherit;
-  font-size: 0.8rem;
+  font-size: 16px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  resize: none;
 }
 
-.room .chatInput:focus {
-  border-color: #dca078;
-  outline: 3px solid rgba(210, 111, 53, 0.12);
+.room .chatInput:focus-visible {
+  outline: 2px solid rgba(210, 111, 53, 0.55);
+  outline-offset: -2px;
+}
+
+.room .chatInputWrap {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  align-items: center;
+}
+
+.room .chatCounter {
+  position: absolute;
+  right: 7px;
+  bottom: 4px;
+  color: var(--room-muted);
+  font-size: 0.65rem;
+  pointer-events: none;
+}
+
+.room .chatEmojiControl {
+  position: static;
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+}
+
+.room .emojiToggle,
+.room .sendButton {
+  display: grid;
+  width: 44px;
+  height: 44px;
+  flex: 0 0 44px;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  cursor: pointer;
+  transition: background-color 160ms ease, color 160ms ease, transform 160ms ease;
+}
+
+.room .emojiToggle {
+  background: transparent;
+  color: var(--room-ink);
+  font-size: 1.45rem;
+}
+
+.room .emojiToggle:hover:not(:disabled) {
+  background: var(--room-wash);
 }
 
 .room .sendButton {
-  flex: 0 0 auto;
-  padding: 0 15px;
+  padding: 0;
+  background: var(--room-accent);
+  color: #fff;
+}
+
+.room .sendButton svg {
+  width: 19px;
+  height: 19px;
+}
+
+.room .sendButton:hover:not(:disabled) {
+  background: #b95d2b;
+  transform: translateY(-1px);
+}
+
+.room .sendButton:disabled,
+.room .emojiToggle:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.room .emojiToggle:focus-visible,
+.room .sendButton:focus-visible,
+.room .emojiPicker button:focus-visible,
+.room .newMessagesButton:focus-visible {
+  outline: 2px solid var(--room-accent);
+  outline-offset: 2px;
+}
+
+.room .emojiPicker {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 0;
+  z-index: 12;
+  width: min(360px, calc(100vw - 32px));
+  max-height: min(430px, 55vh);
+  overflow: auto;
+  padding: 13px;
+  border: 1px solid var(--room-line);
+  border-radius: 18px;
+  background: var(--room-paper);
+  box-shadow: 0 14px 36px rgba(18, 24, 19, 0.22);
+}
+
+.room .emojiPickerHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  color: var(--room-ink);
+  font-size: 0.85rem;
+}
+
+.room .emojiPickerClose {
+  display: grid;
+  width: 34px;
+  height: 34px;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--room-muted);
+  cursor: pointer;
+  font: inherit;
+  font-size: 1.4rem;
+}
+
+.room .emojiPickerClose:hover {
+  background: var(--room-wash);
+}
+
+.room .quickReactions {
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+  padding: 2px 0 8px;
+  border-bottom: 1px solid var(--room-line);
+  scrollbar-width: thin;
+}
+
+.room .quickReactions button,
+.room .emojiGrid button {
+  display: grid;
+  width: 36px;
+  height: 36px;
+  flex: 0 0 36px;
+  place-items: center;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  cursor: pointer;
+  font-size: 1.25rem;
+}
+
+.room .quickReactions button:hover,
+.room .emojiGrid button:hover {
+  background: var(--room-wash);
+  transform: scale(1.08);
+}
+
+.room .emojiCategory h3 {
+  margin: 11px 0 5px;
+  color: var(--room-muted);
+  font-size: 0.68rem;
+  font-weight: 750;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.room .emojiGrid {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: 2px;
 }
 
 .room .chatError {
@@ -1404,23 +1704,11 @@
   line-height: 1.3;
 }
 
-.room .chatMessage {
-  display: flex;
-  width: 100%;
-  align-items: flex-start;
-  gap: 9px;
-}
-
-.room .chatMessage > div {
-  min-width: 0;
-  flex: 1;
-}
-
 .room .chatMessage .participantAvatar,
 .room .chatMessage .participantInitial {
-  width: 30px;
-  height: 30px;
-  flex-basis: 30px;
+  width: 32px;
+  height: 32px;
+  flex-basis: 32px;
   font-size: 0.75rem;
 }
 
@@ -1525,5 +1813,78 @@
     top: 40px;
     max-height: 42%;
     font-size: 0.6rem;
+  }
+}
+
+@media (max-width: 680px) {
+  .room .chat {
+    order: -1;
+    height: 58dvh;
+    min-height: min(420px, 50dvh);
+    max-height: 60dvh;
+    border-radius: 18px;
+  }
+
+  .room .chatHeader {
+    padding: 14px 15px 12px;
+  }
+
+  .room .chatMessages {
+    padding: 12px;
+  }
+
+  .room .chatComposer {
+    padding: 9px 10px calc(9px + env(safe-area-inset-bottom));
+  }
+
+  .room .chatForm {
+    gap: 5px;
+  }
+
+  .room .emojiPicker {
+    left: 0;
+    right: 0;
+    width: auto;
+    max-height: min(55dvh, 480px);
+    padding: 12px;
+    border-radius: 20px;
+  }
+
+  .room .quickReactions button,
+  .room .emojiGrid button {
+    width: 44px;
+    height: 44px;
+    flex-basis: 44px;
+  }
+
+  .room .emojiGrid {
+    grid-template-columns: repeat(auto-fit, minmax(44px, 1fr));
+  }
+}
+
+@keyframes chatMessageAppear {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .room .chatMessages {
+    scroll-behavior: auto;
+  }
+
+  .room .chatMessage,
+  .room .emojiToggle,
+  .room .sendButton,
+  .room .quickReactions button,
+  .room .emojiGrid button {
+    animation: none;
+    transition: none;
   }
 }

@@ -132,8 +132,39 @@ interface ChatMessage {
   name: string;
   profilePhotoUrl: string;
   gender: string;
+  role: "teacher" | "learner" | "administrator";
   body: string;
   createdAt: string;
+}
+
+const MAX_CHAT_MESSAGE_LENGTH = 1000;
+const CHAT_COUNTER_THRESHOLD = 900;
+const QUICK_CHAT_EMOJIS = [
+  "😂", "🤣", "😆", "😄", "😅", "😁", "😹",
+  "👍", "👏", "🙌", "❤️", "🔥", "🎉", "🙏", "😍", "😊", "🤔", "😮", "😢",
+];
+const CHAT_EMOJI_CATEGORIES = [
+  { name: "Smileys", emojis: ["😀", "😃", "😄", "😁", "😆", "😅", "😂", "🤣", "😊", "😉", "😍", "🤔", "😮", "😢"] },
+  { name: "Gestures", emojis: ["👍", "👎", "👏", "🙌", "🙏", "🤝", "✌️", "🤞", "👌", "💪", "👋", "🫶"] },
+  { name: "Hearts", emojis: ["❤️", "🧡", "💛", "💚", "💙", "💜", "🖤", "🤍", "💖", "💗", "💕", "💞"] },
+  { name: "Objects", emojis: ["🔥", "🎉", "🎊", "🎈", "🎁", "💡", "⭐", "🌟", "☕", "🎤", "📚", "✅"] },
+] as const;
+const EMOJI_ONLY_PATTERN =
+  /^(?:\p{Extended_Pictographic}(?:\uFE0F|\uFE0E|\u200D\p{Extended_Pictographic}|\p{Emoji_Modifier})*|\p{Regional_Indicator}{2}|[#*0-9]\uFE0F?\u20E3)+$/u;
+
+function isEmojiOnlyMessage(body: string): boolean {
+  return EMOJI_ONLY_PATTERN.test(body.replace(/\s/gu, ""));
+}
+
+function resizeChatTextarea(textarea: HTMLTextAreaElement | null) {
+  if (!textarea) return;
+  textarea.style.height = "auto";
+  textarea.style.height = `${Math.min(textarea.scrollHeight, 104)}px`;
+  textarea.style.overflowY = textarea.scrollHeight > 104 ? "auto" : "hidden";
+}
+
+function formatChatTime(createdAt: string): string {
+  return new Date(createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 }
 
 interface RecordingUploadSignature {
@@ -223,6 +254,9 @@ export default function LiveClassRoom() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [messageBody, setMessageBody] = useState("");
   const [chatError, setChatError] = useState("");
+  const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
+  const [hasNewMessages, setHasNewMessages] = useState(false);
+  const [isSendingChatMessage, setIsSendingChatMessage] = useState(false);
   const [busy, setBusy] = useState(false);
   const [recordingState, setRecordingState] = useState<"idle" | "recording" | "saved" | "uploading" | "ready" | "failed">("idle");
   const [recordingProgress, setRecordingProgress] = useState(0);
@@ -230,6 +264,14 @@ export default function LiveClassRoom() {
   const [recordingStream, setRecordingStream] = useState<MediaStream | null>(null);
   const [recordingDuration, setRecordingDuration] = useState(0);
   const recorderRef = useRef<MediaRecorder | null>(null);
+  const chatMessagesRef = useRef<HTMLDivElement | null>(null);
+  const chatInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const emojiControlRef = useRef<HTMLDivElement | null>(null);
+  const emojiToggleRef = useRef<HTMLButtonElement | null>(null);
+  const chatSenderIdRef = useRef<string | null>(null);
+  const chatAtBottomRef = useRef(true);
+  const previousChatMessageCountRef = useRef(0);
+  const sendingChatMessageRef = useRef(false);
   const uploadInProgressRef = useRef(false);
   const uploadRecordingRef = useRef<((sessionId: string) => Promise<void>) | null>(null);
   const recordingAudioResumeRef = useRef<(() => Promise<void>) | null>(null);
@@ -298,6 +340,63 @@ export default function LiveClassRoom() {
     );
     setMessages((current) => mergeMessages(current, result.messages));
   }, []);
+
+  useEffect(() => {
+    chatSenderIdRef.current = null;
+    chatAtBottomRef.current = true;
+    previousChatMessageCountRef.current = 0;
+    setHasNewMessages(false);
+  }, [info?.sessionId]);
+
+  useEffect(() => {
+    if (!info?.sessionId || info.role !== "learner") return;
+    try {
+      chatSenderIdRef.current = window.sessionStorage.getItem(`tgf-live-chat-sender:${info.sessionId}`);
+    } catch (error) {
+      console.warn("The chat sender identity could not be restored for this browser tab.", error);
+    }
+  }, [info?.role, info?.sessionId]);
+
+  useEffect(() => {
+    const previousCount = previousChatMessageCountRef.current;
+    const list = chatMessagesRef.current;
+    if (messages.length > previousCount) {
+      if (previousCount > 0 && !chatAtBottomRef.current) {
+        setHasNewMessages(true);
+      } else if (list) {
+        list.scrollTo({
+          top: list.scrollHeight,
+          behavior: previousCount === 0 ? "auto" : "smooth",
+        });
+        setHasNewMessages(false);
+      }
+    }
+    previousChatMessageCountRef.current = messages.length;
+  }, [messages]);
+
+  useEffect(() => {
+    resizeChatTextarea(chatInputRef.current);
+  }, [messageBody]);
+
+  useEffect(() => {
+    if (!emojiPickerOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!(event.target instanceof Node) || !emojiControlRef.current?.contains(event.target)) {
+        setEmojiPickerOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setEmojiPickerOpen(false);
+      emojiToggleRef.current?.focus();
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [emojiPickerOpen]);
 
   useEffect(() => {
     if (!info?.sessionId) return;
@@ -819,10 +918,38 @@ export default function LiveClassRoom() {
     }
   };
 
+  const scrollChatToLatest = (behavior: ScrollBehavior = "smooth") => {
+    const list = chatMessagesRef.current;
+    if (!list) return;
+    list.scrollTo({ top: list.scrollHeight, behavior });
+    chatAtBottomRef.current = true;
+    setHasNewMessages(false);
+  };
+
+  const insertChatEmoji = (emoji: string) => {
+    const textarea = chatInputRef.current;
+    const start = textarea?.selectionStart ?? messageBody.length;
+    const end = textarea?.selectionEnd ?? start;
+    const nextLength = messageBody.length - (end - start) + emoji.length;
+    if (nextLength > MAX_CHAT_MESSAGE_LENGTH) return;
+
+    const nextBody = `${messageBody.slice(0, start)}${emoji}${messageBody.slice(end)}`;
+    setMessageBody(nextBody);
+    setEmojiPickerOpen(false);
+    requestAnimationFrame(() => {
+      if (!textarea) return;
+      textarea.focus();
+      const cursor = start + emoji.length;
+      textarea.setSelectionRange(cursor, cursor);
+    });
+  };
+
   const sendMessage = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!info || !messageBody.trim()) return;
     const body = messageBody.trim();
+    if (!info || !body || sendingChatMessageRef.current) return;
+    sendingChatMessageRef.current = true;
+    setIsSendingChatMessage(true);
     setMessageBody("");
     setChatError("");
     try {
@@ -834,10 +961,22 @@ export default function LiveClassRoom() {
           body: JSON.stringify({ clientMessageId: crypto.randomUUID(), body }),
         },
       );
+      chatSenderIdRef.current = result.message.senderId;
+      if (info.role === "learner") {
+        try {
+          window.sessionStorage.setItem(`tgf-live-chat-sender:${info.sessionId}`, result.message.senderId);
+        } catch (error) {
+          console.warn("The chat sender identity could not be saved for this browser tab.", error);
+        }
+      }
       setMessages((current) => mergeMessages(current, [result.message]));
     } catch (error) {
       setMessageBody(body);
       setChatError(error instanceof Error ? error.message : "Your message could not be sent.");
+    } finally {
+      sendingChatMessageRef.current = false;
+      setIsSendingChatMessage(false);
+      requestAnimationFrame(() => chatInputRef.current?.focus());
     }
   };
 
@@ -882,6 +1021,7 @@ export default function LiveClassRoom() {
       : statusLabel;
   const activeStudents = attendees.filter((attendee) => attendee.isPresent).length;
   const classroomOpen = info.classStatus === "scheduled" || info.classStatus === "live";
+  const currentChatSenderId = isTeacher ? info.teacherId : chatSenderIdRef.current;
 
   return (
     <div className="livekit-dashboard-shell">
@@ -1011,41 +1151,171 @@ export default function LiveClassRoom() {
                 <div><p className={styles.kicker}>Keep the conversation going</p><h2>Class chat</h2></div>
                 <span className={styles.chatIcon} aria-hidden="true">↗</span>
               </header>
-              <div className={`${styles.chatMessages} livekit-chat-messages`} aria-live="polite">
-                {messages.length === 0
-                  ? <p className="livekit-chat-empty">
-                    {info.classStatus === "scheduled" ? "Chat opens when the class starts." : "No messages yet."}
-                  </p>
-                  : messages.map((message) => (
-                    <article className={`${styles.chatMessage} livekit-chat-message`} key={message.id}>
-                      <ParticipantAvatar
-                        name={message.name}
-                        photoUrl={message.profilePhotoUrl}
-                        gender={message.gender}
-                      />
-                      <div>
-                        <strong>{message.name}</strong>
-                        <p>{message.body}</p>
-                        <time dateTime={message.createdAt}>
-                          {new Date(message.createdAt).toLocaleTimeString()}
-                        </time>
-                      </div>
-                    </article>
-                  ))}
+              <div className={styles.chatMessageArea}>
+                <div
+                  className={`${styles.chatMessages} livekit-chat-messages`}
+                  ref={chatMessagesRef}
+                  aria-live="polite"
+                  onScroll={(event) => {
+                    const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
+                    const atBottom = scrollHeight - scrollTop - clientHeight <= 24;
+                    chatAtBottomRef.current = atBottom;
+                    if (atBottom) setHasNewMessages(false);
+                  }}
+                >
+                  {messages.length === 0
+                    ? <p className={`${styles.chatEmpty} livekit-chat-empty`}>
+                      {info.classStatus === "scheduled" ? "Chat opens when the class starts." : "No messages yet. Say hello!"}
+                    </p>
+                    : messages.map((message, index) => {
+                      const previousMessage = messages[index - 1];
+                      const grouped = previousMessage?.senderId === message.senderId;
+                      const isOwn = currentChatSenderId === message.senderId;
+                      const classes = [
+                        styles.chatMessage,
+                        "livekit-chat-message",
+                        isOwn ? styles.chatMessageOwn : styles.chatMessageOther,
+                        grouped ? styles.chatMessageGrouped : "",
+                        isEmojiOnlyMessage(message.body) ? styles.chatMessageEmojiOnly : "",
+                      ].filter(Boolean).join(" ");
+                      return (
+                        <article className={classes} key={message.id}>
+                          {!grouped && (
+                            <ParticipantAvatar
+                              name={message.name}
+                              photoUrl={message.profilePhotoUrl}
+                              gender={message.gender}
+                            />
+                          )}
+                          <div className={styles.chatMessageContent}>
+                            {!grouped && (
+                              <div className={styles.chatMessageHeading}>
+                                <strong>{message.name}</strong>
+                                {message.role === "teacher" && <span className={styles.chatTutorBadge}>Tutor</span>}
+                              </div>
+                            )}
+                            <p className={styles.chatBubble}>{message.body}</p>
+                            <time dateTime={message.createdAt}>{formatChatTime(message.createdAt)}</time>
+                          </div>
+                        </article>
+                      );
+                    })}
+                </div>
+                {hasNewMessages && (
+                  <button
+                    className={styles.newMessagesButton}
+                    type="button"
+                    onClick={() => scrollChatToLatest()}
+                  >
+                    New messages
+                  </button>
+                )}
               </div>
               {chatError && <p className={styles.chatError} role="alert">{chatError}</p>}
-              <form className={`${styles.chatForm} livekit-chat-form`} onSubmit={sendMessage}>
-                <input
-                  className={styles.chatInput}
-                  aria-label="Message"
-                  value={messageBody}
-                  onChange={(event) => setMessageBody(event.target.value)}
-                  maxLength={2000}
-                  placeholder="Write a message…"
-                  disabled={info.classStatus !== "live"}
-                />
-                <button className={`button ${styles.sendButton}`} type="submit" disabled={!messageBody.trim()}>Send</button>
-              </form>
+              <div className={styles.chatComposer}>
+                <form className={`${styles.chatForm} livekit-chat-form`} onSubmit={sendMessage}>
+                  <div className={styles.chatEmojiControl} ref={emojiControlRef}>
+                    <button
+                      ref={emojiToggleRef}
+                      className={styles.emojiToggle}
+                      type="button"
+                      aria-label="Choose emoji"
+                      aria-expanded={emojiPickerOpen}
+                      aria-controls={emojiPickerOpen ? "live-class-chat-emoji-picker" : undefined}
+                      disabled={info.classStatus !== "live"}
+                      onClick={() => setEmojiPickerOpen((open) => !open)}
+                    >
+                      🙂
+                    </button>
+                    {emojiPickerOpen && (
+                      <div
+                        className={styles.emojiPicker}
+                        id="live-class-chat-emoji-picker"
+                        role="dialog"
+                        aria-label="Emoji picker"
+                      >
+                        <div className={styles.emojiPickerHeader}>
+                          <strong>Quick reactions</strong>
+                          <button
+                            className={styles.emojiPickerClose}
+                            type="button"
+                            aria-label="Close emoji picker"
+                            onClick={() => setEmojiPickerOpen(false)}
+                          >
+                            ×
+                          </button>
+                        </div>
+                        <div className={styles.quickReactions}>
+                          {QUICK_CHAT_EMOJIS.map((emoji) => (
+                            <button
+                              key={emoji}
+                              type="button"
+                              aria-label={`Insert ${emoji}`}
+                              onClick={() => insertChatEmoji(emoji)}
+                            >
+                              {emoji}
+                            </button>
+                          ))}
+                        </div>
+                        {CHAT_EMOJI_CATEGORIES.map((category) => (
+                          <section className={styles.emojiCategory} key={category.name}>
+                            <h3>{category.name}</h3>
+                            <div className={styles.emojiGrid}>
+                              {category.emojis.map((emoji) => (
+                                <button
+                                  key={emoji}
+                                  type="button"
+                                  aria-label={`Insert ${emoji}`}
+                                  onClick={() => insertChatEmoji(emoji)}
+                                >
+                                  {emoji}
+                                </button>
+                              ))}
+                            </div>
+                          </section>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                  <div className={styles.chatInputWrap}>
+                    <textarea
+                      className={styles.chatInput}
+                      ref={chatInputRef}
+                      aria-label="Message"
+                      value={messageBody}
+                      onChange={(event) => {
+                        setMessageBody(event.target.value);
+                        resizeChatTextarea(event.currentTarget);
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+                        event.preventDefault();
+                        event.currentTarget.form?.requestSubmit();
+                      }}
+                      maxLength={MAX_CHAT_MESSAGE_LENGTH}
+                      rows={1}
+                      placeholder="Write a message…"
+                      disabled={info.classStatus !== "live"}
+                    />
+                    {messageBody.length >= CHAT_COUNTER_THRESHOLD && (
+                      <span className={styles.chatCounter} aria-hidden="true">
+                        {messageBody.length}/{MAX_CHAT_MESSAGE_LENGTH}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    className={styles.sendButton}
+                    type="submit"
+                    aria-label="Send message"
+                    disabled={!messageBody.trim() || isSendingChatMessage || info.classStatus !== "live"}
+                  >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="m22 2-7 20-4-9-9-4Z" />
+                      <path d="M22 2 11 13" />
+                    </svg>
+                  </button>
+                </form>
+              </div>
             </section>
           </aside>
         </div>
