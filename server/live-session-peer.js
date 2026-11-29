@@ -13,6 +13,15 @@ export function normalizePeerMediaSignal(value) {
         payload.sdp.length === 0 || payload.sdp.length > 12000) {
       return null;
     }
+    if (payload.videoSources !== undefined) {
+      if (!payload.videoSources || typeof payload.videoSources !== "object" ||
+          Array.isArray(payload.videoSources) || Object.keys(payload.videoSources).length > 8) {
+        return null;
+      }
+      for (const [mid, source] of Object.entries(payload.videoSources)) {
+        if (!mid || mid.length > 32 || !["camera", "screen"].includes(source)) return null;
+      }
+    }
   } else if (
     typeof payload.candidate !== "string" ||
     payload.candidate.length === 0 ||

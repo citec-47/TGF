@@ -6,8 +6,12 @@ import styles from "./room.module.css";
 type ParticipantRole = "teacher" | "student";
 type MediaKind = "audio" | "video";
 type PeerSignalType = "offer" | "answer" | "candidate";
+type VideoTrackSource = "camera" | "screen";
 type ViewMode = "speaker" | "gallery";
 type StripPosition = "right" | "left" | "top" | "bottom";
+type PeerSignalPayload = RTCIceCandidateInit | (RTCSessionDescriptionInit & {
+  videoSources?: Record<string, VideoTrackSource>;
+});
 
 const VIEW_PREFERENCES_KEY = "tgf-live-class-view-preferences";
 
@@ -37,7 +41,7 @@ interface PeerSignal {
   id: number;
   fromParticipantId: string;
   type: PeerSignalType;
-  payload: RTCSessionDescriptionInit | RTCIceCandidateInit;
+  payload: PeerSignalPayload;
 }
 
 interface PeerMediaResponse {
@@ -100,6 +104,21 @@ function mediaError(error: unknown, fallback: string): string {
 function logMedia(event: string, details: Record<string, unknown> = {}) {
   if (typeof window === "undefined" || new URLSearchParams(window.location.search).get("debug") !== "1") return;
   console.info("[live-class-media]", event, details);
+}
+
+function addVideoSourceLabels(
+  connection: RTCPeerConnection,
+  videoSender: RTCRtpSender,
+  screenSender: RTCRtpSender,
+  description: RTCSessionDescriptionInit,
+): RTCSessionDescriptionInit & { videoSources: Record<string, VideoTrackSource> } {
+  const videoSources: Record<string, VideoTrackSource> = {};
+  for (const transceiver of connection.getTransceivers()) {
+    if (!transceiver.mid) continue;
+    if (transceiver.sender === videoSender) videoSources[transceiver.mid] = "camera";
+    if (transceiver.sender === screenSender) videoSources[transceiver.mid] = "screen";
+  }
+  return { ...description, videoSources };
 }
 
 function describeTracks(stream: MediaStream | null) {
@@ -482,6 +501,7 @@ export default function LiveMediaRoom({
   }>());
   const permissionSnapshotRef = useRef("");
   const pendingCandidatesRef = useRef(new Map<string, RTCIceCandidateInit[]>());
+  const remoteVideoSourcesRef = useRef(new Map<string, Map<string, VideoTrackSource>>());
   const initiatedOffersRef = useRef(new Set<string>());
   const iceServersRef = useRef<RTCIceServer[]>([]);
   const remoteMediaRef = useRef<MediaStreamEntry[]>(remoteMedia);
@@ -995,7 +1015,7 @@ export default function LiveMediaRoom({
     const sendSignal = async (
       recipientId: string,
       type: PeerSignalType,
-      payload: RTCSessionDescriptionInit | RTCIceCandidateInit,
+      payload: PeerSignalPayload,
     ) => {
       logMedia("signaling message send", {
         recipientId,
@@ -1036,6 +1056,7 @@ export default function LiveMediaRoom({
       if (restartTimer !== undefined) window.clearTimeout(restartTimer);
       peer?.connection.close();
       peerConnectionsRef.current.delete(peerId);
+      remoteVideoSourcesRef.current.delete(peerId);
       poorCameraPeersRef.current.delete(peerId);
       if (poorCameraPeersRef.current.size === 0) void setCameraCaptureQuality(false);
       iceRestartTimersRef.current.delete(peerId);
@@ -1191,7 +1212,16 @@ export default function LiveMediaRoom({
                 signalingState: connection.signalingState,
                 sdpLength: connection.localDescription.sdp?.length || 0,
               });
-              await sendSignal(participant.id, "offer", connection.localDescription.toJSON());
+              await sendSignal(
+                participant.id,
+                "offer",
+                addVideoSourceLabels(
+                  connection,
+                  peerState.videoSender,
+                  peerState.screenSender,
+                  connection.localDescription.toJSON(),
+                ),
+              );
             } catch (reason) {
               iceRestartingPeersRef.current.delete(participant.id);
               iceRestartAttemptsRef.current.set(participant.id, attempt + 1);
@@ -1230,6 +1260,7 @@ export default function LiveMediaRoom({
           muted: event.track.muted,
           readyState: event.track.readyState,
           streams: event.streams.length,
+          streamIds: event.streams.map((stream) => stream.id),
           streamTrackCounts: event.streams.map((stream) => ({
             audio: stream.getAudioTracks().length,
             video: stream.getVideoTracks().length,
@@ -1253,13 +1284,28 @@ export default function LiveMediaRoom({
           trackId: event.track.id,
         }), { once: true });
         const kind = event.track.kind === "video" ? "video" : "audio";
+        const labeledSource = event.transceiver.mid
+          ? remoteVideoSourcesRef.current.get(participant.id)?.get(event.transceiver.mid)
+          : undefined;
         const source = kind === "audio"
           ? "microphone"
-          : event.transceiver === screenTransceiver ? "screen" : "camera";
+          : labeledSource || (event.transceiver === screenTransceiver ? "screen" : "camera");
+        const sharingTeacherScreen = profile.role === "teacher" &&
+          (profile.screenOn || (profile.id === participantIdRef.current && screenOnRef.current));
+        const slot = kind === "audio"
+          ? "audio-element"
+          : source === "screen" || (profile.role === "teacher" && !sharingTeacherScreen)
+            ? "main-stage"
+            : "participant-strip";
         logMedia("remote media stored for rendering", {
           participantId: participant.id,
           kind,
           source,
+          sourceLabel: labeledSource ? "signaling-mid" : "legacy-transceiver-fallback",
+          slot,
+          trackId: event.track.id,
+          streamId: event.streams[0]?.id || null,
+          transceiverMid: event.transceiver.mid,
           active: !event.track.muted && event.track.readyState === "live",
           track: describeTrack(event.track),
         });
@@ -1506,7 +1552,8 @@ export default function LiveMediaRoom({
           initiatedOffersRef.current.has(participant.id)) return;
       initiatedOffersRef.current.add(participant.id);
       try {
-        const { connection } = await createPeer(participant);
+        const peerState = await createPeer(participant);
+        const { connection } = peerState;
         logMedia("offer creation started", {
           participantId: participant.id,
           signalingState: connection.signalingState,
@@ -1524,7 +1571,16 @@ export default function LiveMediaRoom({
           sdpLength: connection.localDescription.sdp?.length || 0,
           signalingState: connection.signalingState,
         });
-        await sendSignal(participant.id, "offer", connection.localDescription.toJSON());
+        await sendSignal(
+          participant.id,
+          "offer",
+          addVideoSourceLabels(
+            connection,
+            peerState.videoSender,
+            peerState.screenSender,
+            connection.localDescription.toJSON(),
+          ),
+        );
       } catch (reason) {
         initiatedOffersRef.current.delete(participant.id);
         throw reason;
@@ -1545,8 +1601,9 @@ export default function LiveMediaRoom({
     const receiveSignal = async (signal: PeerSignal) => {
       const participant = peerProfilesRef.current.get(signal.fromParticipantId);
       if (!participant) return;
-      const { connection } = await createPeer(participant);
-      const payload = signal.payload as RTCSessionDescriptionInit | RTCIceCandidateInit;
+      const peerState = await createPeer(participant);
+      const { connection } = peerState;
+      const payload = signal.payload;
       logMedia("signaling message received", {
         participantId: participant.id,
         type: signal.type,
@@ -1570,7 +1627,16 @@ export default function LiveMediaRoom({
         }
         return;
       }
-      const description = payload as RTCSessionDescriptionInit;
+      const { videoSources, ...description } = payload as RTCSessionDescriptionInit & {
+        videoSources?: Record<string, VideoTrackSource>;
+      };
+      if (videoSources) {
+        remoteVideoSourcesRef.current.set(participant.id, new Map(Object.entries(videoSources)));
+        logMedia("remote video source labels received", {
+          participantId: participant.id,
+          videoSources,
+        });
+      }
       if (signal.type === "offer") {
         const collision = connection.signalingState !== "stable";
         const polite = participantId.localeCompare(participant.id) > 0;
@@ -1606,7 +1672,16 @@ export default function LiveMediaRoom({
           sdpLength: connection.localDescription.sdp?.length || 0,
           signalingState: connection.signalingState,
         });
-        await sendSignal(participant.id, "answer", connection.localDescription.toJSON());
+        await sendSignal(
+          participant.id,
+          "answer",
+          addVideoSourceLabels(
+            connection,
+            peerState.videoSender,
+            peerState.screenSender,
+            connection.localDescription.toJSON(),
+          ),
+        );
       } else {
         await connection.setRemoteDescription(description);
         logMedia("remote answer applied", {
@@ -1879,6 +1954,28 @@ export default function LiveMediaRoom({
       entry.source === "camera" && entry.active)?.stream || null;
   const teacherStream = teacherIsSharingScreen ? null : teacherCamera;
   const mainStream = localScreen || screenVideo?.stream || teacherStream || (isTeacher && cameraOn ? localVideo : null);
+  const mainStageRouteRef = useRef("");
+  useEffect(() => {
+    const lookingFor = teacherIsSharingScreen ? "teacher-screen" : "teacher-camera";
+    const selected = localScreen
+      ? { source: "local-screen", streamId: localScreen.id }
+      : screenVideo
+        ? { participantId: screenVideo.participantId, source: "screen", streamId: screenVideo.stream.id }
+        : teacherStream
+          ? { participantId: teacher?.id, source: "camera", streamId: teacherStream.id }
+          : mainStream
+            ? { source: "local-camera", streamId: mainStream.id }
+            : null;
+    const route = JSON.stringify({ lookingFor, teacherId: teacher?.id || null, selected });
+    if (route === mainStageRouteRef.current) return;
+    mainStageRouteRef.current = route;
+    logMedia("main stage video route", {
+      lookingFor,
+      teacherId: teacher?.id || null,
+      teacherIsSharingScreen,
+      selected,
+    });
+  }, [localScreen, mainStream, screenVideo, teacher?.id, teacherIsSharingScreen, teacherStream]);
   const mainLabel = localScreen
     ? "Your shared screen"
     : screenVideo

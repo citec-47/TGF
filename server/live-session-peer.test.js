@@ -5,8 +5,11 @@ import { isPeerMediaUuid, normalizePeerMediaSignal } from "./live-session-peer.j
 test("accepts valid descriptions and ICE candidates", () => {
   assert.deepEqual(normalizePeerMediaSignal({
     type: "offer",
-    payload: { type: "offer", sdp: "v=0\r\n" },
-  }), { type: "offer", payload: { type: "offer", sdp: "v=0\r\n" } });
+    payload: { type: "offer", sdp: "v=0\r\n", videoSources: { "0": "camera", "1": "screen" } },
+  }), {
+    type: "offer",
+    payload: { type: "offer", sdp: "v=0\r\n", videoSources: { "0": "camera", "1": "screen" } },
+  });
   assert.deepEqual(normalizePeerMediaSignal({
     type: "candidate",
     payload: { candidate: "candidate:1 1 UDP 1 192.0.2.1 5000 typ host", sdpMLineIndex: 0 },
@@ -26,6 +29,10 @@ test("rejects malformed, oversized, and mismatched peer signals", () => {
   assert.equal(normalizePeerMediaSignal({
     type: "candidate",
     payload: { candidate: "", sdpMLineIndex: -1 },
+  }), null);
+  assert.equal(normalizePeerMediaSignal({
+    type: "offer",
+    payload: { type: "offer", sdp: "v=0\r\n", videoSources: { "0": "unknown" } },
   }), null);
 });
 
