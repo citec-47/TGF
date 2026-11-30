@@ -1045,7 +1045,7 @@ async function getAdminOverview(): Promise<Response> {
            (SELECT count(*) FROM tgf_users
             WHERE role = 'learner' AND account_status <> 'rejected')::text AS student_count,
            (SELECT count(*) FROM tgf_users
-            WHERE role = 'learner' AND account_status = 'pending')::text AS pending_account_count,
+            WHERE role IN ('learner', 'teacher') AND account_status = 'pending')::text AS pending_account_count,
            (SELECT count(*) FROM tgf_programmes)::text AS programme_count,
            (SELECT count(*) FROM tgf_users
             WHERE role <> 'learner' AND account_status = 'active' AND is_frozen = FALSE)::text AS team_count,
@@ -1163,16 +1163,17 @@ async function listPendingAccounts(): Promise<Response> {
       id: string;
       full_name: string;
       email: string;
+      role: string;
       whatsapp_number: string | null;
       created_at: Date;
       courses: string;
     }>(
-      `SELECT u.id, u.full_name, u.email, u.whatsapp_number, u.created_at,
+      `SELECT u.id, u.full_name, u.email, u.role, u.whatsapp_number, u.created_at,
               COALESCE(string_agg(DISTINCT p.title, ', ' ORDER BY p.title), 'Not selected') AS courses
        FROM tgf_users u
        LEFT JOIN tgf_enrollments e ON e.user_id = u.id
        LEFT JOIN tgf_programmes p ON p.id = e.programme_id
-       WHERE u.role = 'learner' AND u.account_status = 'pending'
+       WHERE u.role IN ('learner', 'teacher') AND u.account_status = 'pending'
        GROUP BY u.id
        ORDER BY u.created_at, lower(u.full_name)`,
     );
@@ -1180,6 +1181,7 @@ async function listPendingAccounts(): Promise<Response> {
       id: row.id,
       fullName: row.full_name,
       email: row.email,
+      role: row.role,
       whatsappNumber: row.whatsapp_number || "",
       courses: row.courses,
       registeredAt: row.created_at,
@@ -1190,7 +1192,7 @@ async function listPendingAccounts(): Promise<Response> {
   }
 }
 
-async function reviewLearnerAccount(
+async function reviewPendingAccount(
   request: Request,
   accountId: string,
   actor: UserSessionRow,
@@ -1217,9 +1219,9 @@ async function reviewLearnerAccount(
         [accountId],
       );
       const user = current.rows[0];
-      if (!user || user.role !== "learner") {
+      if (!user || !["learner", "teacher"].includes(user.role)) {
         await client.query("ROLLBACK");
-        return jsonResponse(404, { error: "This pending student account was not found." });
+        return jsonResponse(404, { error: "This pending account was not found." });
       }
       if (user.account_status !== "pending") {
         await client.query("ROLLBACK");
@@ -2346,7 +2348,10 @@ async function saveModuleWeeks(request: Request, moduleId: string): Promise<Resp
   }
 }
 
-async function registerLearner(request: Request): Promise<Response> {
+async function registerAccount(
+  request: Request,
+  role: "learner" | "teacher",
+): Promise<Response> {
   if (!hasSameOrigin(request)) {
     return jsonResponse(403, { error: "This request must come from the TGFVP website." });
   }
@@ -2362,7 +2367,11 @@ async function registerLearner(request: Request): Promise<Response> {
     const fullName = typeof body.fullName === "string" ? body.fullName.trim() : "";
     const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
     const password = typeof body.password === "string" ? body.password : "";
-    const gender = body.gender === undefined ? "unspecified" : body.gender;
+    const gender = role === "teacher"
+      ? "unspecified"
+      : body.gender === undefined
+        ? "unspecified"
+        : body.gender;
     if (typeof gender !== "string" || !["male", "female", "unspecified"].includes(gender)) {
       return jsonResponse(400, { error: "Choose a valid gender option." });
     }
@@ -2387,9 +2396,9 @@ async function registerLearner(request: Request): Promise<Response> {
         `INSERT INTO tgf_users
            (full_name, email, password_hash, whatsapp_number, role, subsidiary, gender, is_frozen,
             must_change_password, account_status)
-         VALUES ($1, $2, $3, $4, 'learner', 'tgfvp', $5, FALSE, FALSE, 'pending')
+         VALUES ($1, $2, $3, $4, $5, 'tgfvp', $6, FALSE, FALSE, 'pending')
          RETURNING id`,
-        [fullName, email, hashPassword(password), whatsappResult.whatsappNumber, gender],
+        [fullName, email, hashPassword(password), whatsappResult.whatsappNumber, role, gender],
       );
       id = result.rows[0].id;
       await client.query(
@@ -2404,6 +2413,9 @@ async function registerLearner(request: Request): Promise<Response> {
       throw error;
     } finally {
       client.release();
+    }
+    if (role === "teacher") {
+      return jsonResponse(201, { registered: true, status: "pending" });
     }
     return jsonResponse(
       201,
@@ -2424,7 +2436,7 @@ async function registerLearner(request: Request): Promise<Response> {
         });
       }
     }
-    safeLogFailure("Learner registration", error);
+    safeLogFailure(role === "teacher" ? "Teacher registration" : "Learner registration", error);
     return jsonResponse(503, { error: "Registration is temporarily unavailable." });
   }
 }
@@ -7791,7 +7803,11 @@ async function handleRequest(request: Request): Promise<Response> {
   }
 
   if (pathname === "/api/register" && request.method === "POST") {
-    return registerLearner(request);
+    return registerAccount(request, "learner");
+  }
+
+  if (pathname === "/api/register/teacher" && request.method === "POST") {
+    return registerAccount(request, "teacher");
   }
 
   if (pathname === "/api/board-members" && request.method === "GET") {
@@ -8576,6 +8592,15 @@ async function handleRequest(request: Request): Promise<Response> {
           error: "This account is currently frozen. Contact your TGF Group administrator.",
         });
       }
+      if (user.role === "teacher" && user.account_status !== "active") {
+        return jsonResponse(403, {
+          error: user.account_status === "pending"
+            ? "Your teacher account is awaiting administrator approval."
+            : user.rejection_reason
+              ? `Your teacher account request was not approved: ${user.rejection_reason}`
+              : "This teacher account is not approved. Contact your administrator.",
+        });
+      }
       const address = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
       loginAttempts.delete(address);
       return jsonResponse(
@@ -8966,7 +8991,7 @@ async function handleRequest(request: Request): Promise<Response> {
     if (!hasSameOrigin(request)) {
       return jsonResponse(403, { error: "This request must come from the TGFVP website." });
     }
-    return reviewLearnerAccount(request, segments[3], administrator);
+    return reviewPendingAccount(request, segments[3], administrator);
   }
 
   if (

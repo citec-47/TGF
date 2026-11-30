@@ -1178,7 +1178,12 @@
         list.classList.add("live-class-grid");
         list.replaceChildren();
         const isOverview = list.hasAttribute("data-collab-live-overview");
-        const occurrences = isOverview ? upcoming.slice(0, 3) : upcoming;
+        const isTeacherOverview = list.hasAttribute("data-collab-teacher-overview");
+        const occurrences = isTeacherOverview
+          ? upcoming.slice(0, 1)
+          : isOverview
+            ? upcoming.slice(0, 3)
+            : upcoming;
         if (!occurrences.length) {
           setEmpty(list, isOverview
             ? "No upcoming events are scheduled yet."

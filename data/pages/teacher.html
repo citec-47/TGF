@@ -50,7 +50,7 @@
       <section id="teacher-login-panel" class="portal-login" hidden>
         <p class="eyebrow"><span></span> TGFVP teacher access</p>
         <h1>Welcome<br><em>to the studio.</em></h1>
-        <p class="admin-intro">Sign in with a teacher account created by your TGF Group administrator.</p>
+        <p class="admin-intro">Sign in with your teacher account or request one for administrator approval.</p>
         <form class="admin-form login-form" id="teacher-login-form">
           <label for="teacher-login-email">Email address</label>
           <input id="teacher-login-email" name="email" type="email" autocomplete="username" required>
@@ -58,6 +58,21 @@
           <input id="teacher-login-password" name="password" type="password" autocomplete="current-password" required>
           <button class="button button-orange" type="submit">Sign in <span aria-hidden="true">↗</span></button>
           <p class="admin-message" id="teacher-login-message" role="alert" aria-live="polite"></p>
+        </form>
+        <form class="admin-form register-form" id="teacher-register-form">
+          <h2>Create a teacher account</h2>
+          <label for="teacher-register-name">Full name</label>
+          <input id="teacher-register-name" name="fullName" minlength="2" maxlength="120" autocomplete="name" required>
+          <label for="teacher-register-email">Email address</label>
+          <input id="teacher-register-email" name="email" type="email" autocomplete="email" required>
+          <label for="teacher-register-whatsapp">WhatsApp number</label>
+          <input id="teacher-register-whatsapp" name="whatsappNumber" type="tel" autocomplete="tel" placeholder="+237 6XX XXX XXX" required>
+          <p class="admin-field-hint">Include your international country code, for example +237 for Cameroon.</p>
+          <label for="teacher-register-password">Create a password</label>
+          <input id="teacher-register-password" name="password" type="password" minlength="14" maxlength="1024" autocomplete="new-password" required>
+          <p class="admin-field-hint">Use at least 14 characters. An administrator must approve your teacher account before you can sign in.</p>
+          <button class="button button-dark" type="submit">Request teacher account <span aria-hidden="true">↗</span></button>
+          <p class="admin-message" id="teacher-register-message" role="status" aria-live="polite"></p>
         </form>
       </section>
 
@@ -159,12 +174,12 @@
                 <div class="collaboration-schedule-list" data-collab-live-sessions aria-live="polite"></div>
               </div>
               <h3>Your next timetable class</h3>
-              <div class="collaboration-schedule-list" data-collab-live-overview aria-live="polite"></div>
+              <div class="collaboration-schedule-list" data-collab-live-overview data-collab-teacher-overview aria-live="polite"></div>
             </section>
 
             <section class="student-dashboard-section" id="teacher-classes" data-teacher-dashboard-view="teacher-classes" aria-labelledby="teacher-classes-title">
               <div class="student-dashboard-section-heading">
-                <div><p class="micro-label">Class schedule</p><h2 id="teacher-classes-title">Upcoming live classes</h2></div>
+                <div><p class="micro-label">Class schedule</p><h2 id="teacher-classes-title">Next incoming class</h2></div>
                 <span class="student-section-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2" /><path d="m10 9 5 3-5 3z" /></svg></span>
               </div>
               <p class="admin-message" id="teacher-class-message" role="status" aria-live="polite"></p>

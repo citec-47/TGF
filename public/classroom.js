@@ -2161,8 +2161,8 @@ async function loadTeacherStudio() {
     }
     const classList = document.querySelector("#teacher-class-list");
     classList.replaceChildren();
-    if (!classes.length) classList.append(node("p", "admin-empty", "No upcoming live classes yet."));
-    for (const liveClass of classes) {
+    if (!upcomingClasses.length) classList.append(node("p", "admin-empty", "No upcoming live class is scheduled yet."));
+    for (const liveClass of upcomingClasses.slice(0, 1)) {
       const item = node("article", "live-class-card");
       const details = node("div");
       details.append(
@@ -3132,6 +3132,35 @@ if (registerForm) {
       });
       registerForm.reset();
       await loadClassroomSession();
+    } catch (error) {
+      showMessage(message, error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
+
+const teacherRegisterForm = document.querySelector("#teacher-register-form");
+if (teacherRegisterForm) {
+  teacherRegisterForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!teacherRegisterForm.reportValidity()) return;
+    const button = teacherRegisterForm.querySelector("button[type=submit]");
+    button.disabled = true;
+    const message = document.querySelector("#teacher-register-message");
+    showMessage(message, "");
+    try {
+      await requestJson("/api/register/teacher", {
+        method: "POST",
+        body: JSON.stringify({
+          fullName: teacherRegisterForm.elements.fullName.value.trim(),
+          email: teacherRegisterForm.elements.email.value.trim(),
+          whatsappNumber: teacherRegisterForm.elements.whatsappNumber.value.trim(),
+          password: teacherRegisterForm.elements.password.value,
+        }),
+      });
+      teacherRegisterForm.reset();
+      showMessage(message, "Your teacher account request was submitted. An administrator must approve it before you can sign in.");
     } catch (error) {
       showMessage(message, error.message, true);
     } finally {

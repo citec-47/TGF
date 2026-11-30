@@ -292,7 +292,7 @@ function renderAdminOverview(overview) {
     {
       count: overview.tasks.pendingAccounts,
       title: "Account approvals",
-      description: "Student registrations are waiting for review.",
+      description: "Student and teacher registrations are waiting for review.",
       view: "pending-accounts",
       action: "Review accounts",
     },
@@ -2968,7 +2968,7 @@ function renderPendingAccounts() {
   pendingAccountNavCount.textContent = String(pendingAccounts.length);
   pendingAccountNavCount.hidden = pendingAccounts.length === 0;
   if (!pendingAccounts.length) {
-    pendingAccountList.append(makeTag("p", "admin-empty", "There are no student registrations waiting for approval."));
+    pendingAccountList.append(makeTag("p", "admin-empty", "There are no student or teacher registrations waiting for approval."));
     return;
   }
   for (const account of pendingAccounts) {
@@ -2980,9 +2980,11 @@ function renderPendingAccounts() {
     }).format(new Date(account.registeredAt));
     details.append(
       makeTag("h3", "", account.fullName),
+      makeTag("p", "admin-location-subtitle", account.role === "teacher" ? "Teacher account" : "Student account"),
       makeTag("p", "admin-location-subtitle", account.email),
       makeTag("p", "admin-location-subtitle", `WhatsApp: ${account.whatsappNumber || "Not provided"}`),
-      makeTag("p", "admin-location-subtitle", `Course: ${account.courses} · Registered ${registered}`),
+      ...(account.role === "teacher" ? [] : [makeTag("p", "admin-location-subtitle", `Course: ${account.courses}`)]),
+      makeTag("p", "admin-location-subtitle", `Registered ${registered}`),
     );
     const actions = makeTag("div", "admin-user-controls");
     const approve = makeTag("button", "small-action pending-account-approve", "Approve");
